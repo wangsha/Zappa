@@ -5777,6 +5777,129 @@ class TestUploadToS3ErrorHandling(unittest.TestCase):
         z.s3_client.create_bucket.assert_not_called()
 
 
+class TestFunctionURLDomains(unittest.TestCase):
+    def setUp(self):
+        self.z = Zappa(aws_region="us-east-1", load_credentials=False)
+        self.z.lambda_client = mock.MagicMock()
+        self.z.cloudfront_client = self.cf = mock.MagicMock()
+        self.z.route53 = self.dns = mock.MagicMock()
+        self.host = "abc.lambda-url.us-east-1.on.aws"
+        self.z.lambda_client.get_function_url_config.return_value = {"FunctionUrl": f"https://{self.host}/"}
+        self.domains = ["app.example.com"]
+        self.config = {
+            "CallerReference": "zappa-create-function-url-custom-domain-app",
+            "Enabled": True,
+            "Aliases": {"Items": self.domains, "Quantity": 1},
+            "Origins": {"Items": [{"DomainName": self.host}], "Quantity": 1},
+        }
+        self.distribution = {"Id": "DIST", "DomainName": "target.cloudfront.net", "DistributionConfig": self.config}
+        self.pages = self.cf.get_paginator.return_value
+        self.pages.paginate.return_value = [
+            {"DistributionList": {}},
+            {"DistributionList": {"Items": [{"Id": "DIST", "Origins": self.config["Origins"]}]}},
+        ]
+        self.cf.get_distribution.return_value = {"Distribution": self.distribution, "ETag": "old"}
+        self.cf.update_distribution.return_value = {"Distribution": self.distribution, "ETag": "new"}
+        self.z.get_hosted_zone_id_for_domain = mock.Mock(return_value="ZONE")
+        self.dns.get_hosted_zone.return_value = {"HostedZone": {"Name": "example.com."}}
+
+    def test_function_url_create_without_distributions(self):
+        self.pages.paginate.return_value = [{"DistributionList": {"Quantity": 0}}]
+        self.cf.create_distribution.return_value = {"Distribution": self.distribution}
+        name = self.z.update_lambda_function_url_domains("app", self.domains, "cert", {})
+        self.assertEqual(name, "target.cloudfront.net")
+        config = self.cf.create_distribution.call_args.kwargs["DistributionConfig"]
+        self.assertEqual(config["Origins"]["Items"][0]["DomainName"], self.host)
+        self.assertEqual(config["Aliases"]["Items"], self.domains)
+
+    def test_function_url_update_uses_current_etag(self):
+        self.z.update_lambda_function_url_domains("app", ["new.example.com"], "cert", {})
+        update = self.cf.update_distribution.call_args.kwargs
+        self.assertEqual(update["IfMatch"], "old")
+        self.assertEqual(update["DistributionConfig"]["CallerReference"], self.config["CallerReference"])
+        self.assertEqual(update["DistributionConfig"]["Aliases"]["Items"], ["new.example.com"])
+        self.cf.create_distribution.assert_not_called()
+
+    def test_function_url_cleanup_matches_dns_and_waits_for_disable(self):
+        self.domains.append("example.com")
+        records = [
+            {"Name": "app.example.com.", "Type": "CNAME", "TTL": 60, "ResourceRecords": [{"Value": "target.cloudfront.net."}]},
+            {"Name": "example.com.", "Type": "A", "AliasTarget": {"DNSName": "target.cloudfront.net."}},
+        ]
+        self.dns.list_resource_record_sets.side_effect = [{"ResourceRecordSets": [r]} for r in records]
+        self.z.undeploy_function_url_domains("app", self.domains, {})
+        for record in records:
+            self.dns.change_resource_record_sets.assert_any_call(
+                HostedZoneId="ZONE", ChangeBatch={"Changes": [{"Action": "DELETE", "ResourceRecordSet": record}]}
+            )
+        self.assertFalse(self.cf.update_distribution.call_args.kwargs["DistributionConfig"]["Enabled"])
+        self.cf.get_waiter.return_value.wait.assert_called_once_with(Id="DIST")
+        self.cf.delete_distribution.assert_called_once_with(Id="DIST", IfMatch="new")
+
+    def test_function_url_cleanup_preserves_repointed_dns(self):
+        self.dns.list_resource_record_sets.return_value = {
+            "ResourceRecordSets": [{"Name": "app.example.com.", "Type": "CNAME", "ResourceRecords": [{"Value": "other."}]}]
+        }
+        self.z.undeploy_function_url_domains("app", self.domains, {})
+        self.dns.change_resource_record_sets.assert_not_called()
+
+    def test_function_url_cleanup_skips_external_dns_and_disabled_distribution_update(self):
+        self.config["Enabled"] = False
+        self.z.undeploy_function_url_domains("app", self.domains, {}, route53=False)
+        self.assertFalse(self.dns.mock_calls)
+        self.cf.update_distribution.assert_not_called()
+        self.cf.delete_distribution.assert_called_once_with(Id="DIST", IfMatch="old")
+
+    def test_function_url_cleanup_ignores_unrelated_distribution(self):
+        self.config["CallerReference"] = "other"
+        self.z.undeploy_function_url_domains("app", self.domains, {})
+        self.cf.update_distribution.assert_not_called()
+        self.cf.delete_distribution.assert_not_called()
+        self.assertFalse(self.dns.mock_calls)
+
+    def test_function_url_cleanup_refuses_additional_aliases(self):
+        with self.assertRaises(ValueError):
+            self.z.undeploy_function_url_domains("app", ["other.example.com"], {})
+        self.cf.delete_distribution.assert_not_called()
+        self.assertFalse(self.dns.mock_calls)
+
+    def test_function_url_cleanup_stops_if_disable_wait_fails(self):
+        self.cf.get_waiter.return_value.wait.side_effect = RuntimeError("timeout")
+        with self.assertRaises(RuntimeError):
+            self.z.undeploy_function_url_domains("app", self.domains, {}, route53=False)
+        self.cf.delete_distribution.assert_not_called()
+
+    def test_function_url_cleanup_refuses_shared_origins(self):
+        self.config["Origins"]["Items"].append({"DomainName": "another.example.com"})
+        with self.assertRaises(ValueError):
+            self.z.undeploy_function_url_domains("app", self.domains, {})
+        self.cf.update_distribution.assert_not_called()
+        self.assertFalse(self.dns.mock_calls)
+
+    def test_function_url_cleanup_missing_url(self):
+        self.z.lambda_client.get_function_url_config.side_effect = botocore.exceptions.ClientError(
+            {"Error": {"Code": "ResourceNotFoundException"}}, "GetFunctionUrlConfig"
+        )
+        self.z.undeploy_function_url_domains("app", self.domains, {})
+        self.cf.get_paginator.assert_not_called()
+
+    def test_certify_function_url_without_api_gateway_domain(self):
+        cli = ZappaCLI()
+        cli.zappa = mock.MagicMock()
+        cli.zappa.get_lambda_function_versions.return_value = ["1"]
+        cli.api_stage = "dev"
+        cli.zappa_settings = {"dev": {"certificate_arn": "cert", "route53_enabled": False}}
+        cli.lambda_name = "app"
+        cli.domain = None
+        cli.use_function_url = True
+        cli.function_url_domains = self.domains
+        cli.function_url_cloudfront_config = {}
+        cli.certify(no_confirm=True)
+        cli.zappa.update_lambda_function_url_domains.assert_called_once_with("app", self.domains, "cert", {})
+        cli.zappa.update_route53_records.assert_not_called()
+        cli.zappa.create_domain_name.assert_not_called()
+
+
 class TestUpdateCognito(unittest.TestCase):
     """Tests for Zappa.update_cognito LambdaConfig merging (#1494)"""
 
@@ -6040,6 +6163,21 @@ class TestNonInteractive(unittest.TestCase):
         zappa_cli.use_alb = False
         zappa_cli.use_apigateway = False
         return zappa_cli
+
+    def test_undeploy_function_url_domains_before_removing_lambda(self):
+        cli = self._undeploy_cli()
+        cli.use_function_url = True
+        cli.function_url_domains = ["app.example.com"]
+        cli.function_url_cloudfront_config = {}
+        cli.override_stage_config_setting("route53_enabled", False)
+        with mock.patch.object(cli, "unschedule"):
+            cli.undeploy(no_confirm=True)
+        cli.zappa.assert_has_calls(
+            [
+                mock.call.undeploy_function_url_domains(cli.lambda_name, cli.function_url_domains, {}, route53=False),
+                mock.call.delete_lambda_function(cli.lambda_name),
+            ]
+        )
 
     def test_undeploy_interactive_prompts_and_proceeds_on_yes(self):
         zappa_cli = self._undeploy_cli()
