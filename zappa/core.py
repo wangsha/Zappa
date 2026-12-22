@@ -1271,7 +1271,6 @@ class Zappa:
         aws_environment_variables=None,
         aws_kms_key_arn=None,
         snap_start=None,
-        capacity_provider_config=None,
         xray_tracing=False,
         local_zip=None,
         use_alb=False,
@@ -1302,13 +1301,6 @@ class Zappa:
         if not architecture:
             self.architecture = "x86_64"
 
-        uses_capacity_provider = bool(capacity_provider_config)
-        uses_vpc = bool(vpc_config and (vpc_config.get("SubnetIds") or vpc_config.get("SecurityGroupIds")))
-        if uses_capacity_provider and uses_vpc:
-            raise ValueError(
-                "Lambda capacity providers cannot be used with VPC configurations. "
-                "Remove VPC settings or disable the capacity provider."
-            )
 
         kwargs = dict(
             FunctionName=function_name,
@@ -1329,9 +1321,6 @@ class Zappa:
             # zappa currently only supports a single architecture, and uses a str value internally
             Architectures=[self.architecture],
         )
-        if capacity_provider_config:
-            kwargs["CapacityProviderConfig"] = capacity_provider_config
-            kwargs.pop("VpcConfig")
         if not docker_image_uri:
             kwargs["Runtime"] = runtime
             kwargs["Handler"] = handler
@@ -1401,12 +1390,7 @@ class Zappa:
         if self.tags:
             self.lambda_client.tag_resource(Resource=resource_arn, Tags=self.tags)
 
-        if uses_capacity_provider:
-            if concurrency is not None:
-                logger.warning(
-                    "Reserved concurrency is not supported with Lambda capacity providers; skipping reserved concurrency."
-                )
-        elif concurrency is not None:
+        if concurrency is not None:
             self.lambda_client.put_function_concurrency(
                 FunctionName=resource_arn,
                 ReservedConcurrentExecutions=concurrency,
@@ -1426,7 +1410,6 @@ class Zappa:
         local_zip=None,
         num_revisions=None,
         concurrency=None,
-        capacity_provider_config=None,
         docker_image_uri=None,
         architecture=None,
         snap_start=None,
@@ -1459,56 +1442,43 @@ class Zappa:
         if not snap_start or snap_start == "None":
             self.migrate_lambda_alias(function_name, ALB_LAMBDA_ALIAS, version, create_if_missing=False)
 
-        uses_capacity_provider = bool(capacity_provider_config)
-        if not uses_capacity_provider:
-            try:
-                function_configuration = self.lambda_client.get_function_configuration(FunctionName=function_name)
-                uses_capacity_provider = bool(function_configuration.get("CapacityProviderConfig"))
-            except botocore.exceptions.ClientError:
-                uses_capacity_provider = False
-
-        if uses_capacity_provider:
-            if concurrency is not None:
-                logger.warning(
-                    "Reserved concurrency is not supported with Lambda capacity providers; skipping reserved concurrency."
-                )
+        if concurrency is not None:
+            self.lambda_client.put_function_concurrency(
+                FunctionName=function_name,
+                ReservedConcurrentExecutions=concurrency,
+            )
         else:
-            if concurrency is not None:
-                self.lambda_client.put_function_concurrency(
-                    FunctionName=function_name,
-                    ReservedConcurrentExecutions=concurrency,
-                )
-            else:
-                self.lambda_client.delete_function_concurrency(FunctionName=function_name)
+            self.lambda_client.delete_function_concurrency(FunctionName=function_name)
 
         if num_revisions:
             # Find the existing revision IDs for the given function
             # Related: https://github.com/Miserlou/Zappa/issues/1402
-            versions_in_lambda = self.list_lambda_function_versions(function_name)
+            versions_in_lambda = []
+            versions = self.lambda_client.list_versions_by_function(FunctionName=function_name)
+            for version in versions["Versions"]:
+                versions_in_lambda.append(version["Version"])
+            while "NextMarker" in versions:
+                versions = self.lambda_client.list_versions_by_function(
+                    FunctionName=function_name, Marker=versions["NextMarker"]
+                )
+                for version in versions["Versions"]:
+                    versions_in_lambda.append(version["Version"])
             versions_in_lambda.remove("$LATEST")
-
-            if "$LATEST.PUBLISHED" in versions_in_lambda:
-                versions_in_lambda.remove("$LATEST.PUBLISHED")
-            # Delete older revisions if their number exceeds the specified limit
-            for version in versions_in_lambda[::-1][num_revisions:]:
+            versions_to_delete = versions_in_lambda[::-1][num_revisions:]
+            if versions_to_delete:
+                logger.info(
+                    "Pruning %d Lambda function version(s) for %s (retaining latest %d): %s",
+                    len(versions_to_delete),
+                    function_name,
+                    num_revisions,
+                    ", ".join(versions_to_delete),
+                )
+            for version in versions_to_delete:
                 self.lambda_client.delete_function(FunctionName=function_name, Qualifier=version)
 
         self.wait_until_lambda_function_is_updated(function_name)
 
         return resource_arn
-
-    def list_lambda_function_versions(self, function_name):
-        versions_in_lambda = []
-        versions = self.lambda_client.list_versions_by_function(FunctionName=function_name)
-        for version in versions["Versions"]:
-            versions_in_lambda.append(version["Version"])
-        while "NextMarker" in versions:
-            versions = self.lambda_client.list_versions_by_function(
-                    FunctionName=function_name, Marker=versions["NextMarker"]
-                )
-            for version in versions["Versions"]:
-                versions_in_lambda.append(version["Version"])
-        return versions_in_lambda
 
     def update_lambda_configuration(
         self,
@@ -1527,7 +1497,6 @@ class Zappa:
         aws_kms_key_arn=None,
         layers=None,
         snap_start=None,
-        capacity_provider_config=None,
         provisioned_concurrency=None,
         wait=True,
         architecture=None,
@@ -1550,14 +1519,6 @@ class Zappa:
             aws_environment_variables = {}
         if not layers:
             layers = []
-
-        uses_capacity_provider = bool(capacity_provider_config)
-        uses_vpc = bool(vpc_config and (vpc_config.get("SubnetIds") or vpc_config.get("SecurityGroupIds")))
-        if uses_capacity_provider and uses_vpc:
-            raise ValueError(
-                "Lambda capacity providers cannot be used with VPC configurations. "
-                "Remove VPC settings or disable the capacity provider."
-            )
 
         if wait:
             # Wait until function is ready, otherwise expected keys will be missing from 'lambda_aws_config'.
@@ -1588,10 +1549,6 @@ class Zappa:
             "SnapStart": {"ApplyOn": snap_start if snap_start else "None"},
         }
 
-        if capacity_provider_config:
-            kwargs["CapacityProviderConfig"] = capacity_provider_config
-            kwargs.pop("VpcConfig")
-
         if lambda_aws_config.get("PackageType", None) != "Image":
             kwargs.update(
                 {
@@ -1604,37 +1561,6 @@ class Zappa:
         response = self.lambda_client.update_function_configuration(**kwargs)
 
         resource_arn = response["FunctionArn"]
-        if capacity_provider_config:
-
-            capacity_provider_arn = capacity_provider_config["LambdaManagedInstancesCapacityProviderConfig"][
-                "CapacityProviderArn"
-            ]
-            capacity_provider_name_part = capacity_provider_arn
-            if "capacity-provider/" in capacity_provider_name_part:
-                capacity_provider_name_part = capacity_provider_name_part.split("capacity-provider/", 1)[1]
-            elif "capacity-provider:" in capacity_provider_name_part:
-                capacity_provider_name_part = capacity_provider_name_part.split("capacity-provider:", 1)[1]
-            capacity_provider_name = capacity_provider_name_part.rsplit("/", 1)[-1]
-            # wait for latest version
-            versions_in_lambda = self.list_lambda_function_versions(function_name=function_name)
-            latest_version = max(int(v) for v in versions_in_lambda if v.isdigit())
-
-            self.wait_for_capacity_provider_response(
-                capacity_provider_name=capacity_provider_name,
-                function_arn=f"{response["FunctionArn"]}:{latest_version}",
-                function_state="Active",
-            )
-      
-            # publish to latest
-            response = self.lambda_client.publish_version(FunctionName=function_name, PublishTo="LATEST_PUBLISHED")
-            logger.info(f"Publish to {response['FunctionArn']}")
-
-            time.sleep(10)
-            self.wait_for_capacity_provider_response(
-                capacity_provider_name=capacity_provider_name,
-                function_arn=response["FunctionArn"],
-                function_state="Active",
-            )
 
         if self.tags:
             self.lambda_client.tag_resource(Resource=resource_arn, Tags=self.tags)
@@ -1829,93 +1755,6 @@ class Zappa:
         waiter = self.lambda_client.get_waiter("function_updated")
         logger.info(f"Waiting for lambda function [{function_name}] to be updated...")
         waiter.wait(FunctionName=function_name)
-
-    def wait_for_capacity_provider_response(
-        self,
-        function_arn: str,
-        capacity_provider_name: str,
-        function_state: str = "Active",
-        marker: str | None = None,
-        max_attempts: int = 60,
-        delay_seconds: float = 5,
-    ):
-        """
-        Call list_function_versions_by_capacity_provider with retry.
-
-        If function_arn is provided:
-        - function_state="Active": poll until the matching FunctionVersion has State=Active
-        - function_state="Empty": poll until the matching FunctionVersion record is no longer returned
-        In both modes, if the matching record is ever seen in State=Failed, raises RuntimeError.
-        Returns the last API response seen.
-        """
-        if not capacity_provider_name:
-            raise ValueError("capacity_provider_name is required.")
-
-        normalized_state = (function_state or "").strip().lower()
-        if normalized_state not in ("active", "empty"):
-            raise ValueError("function_state must be 'Active' or 'Empty'.")
-
-        list_kwargs = {"CapacityProviderName": capacity_provider_name}
-        if marker:
-            list_kwargs["Marker"] = marker
-
-        logger.info(f"Wait for {function_arn} to be {function_state} ...")
-        last_response = None
-        for attempt in range(1, max_attempts + 1):
-            try:
-                response = self.lambda_client.list_function_versions_by_capacity_provider(**list_kwargs)
-                last_response = response
-            except botocore.exceptions.ClientError as e:
-                error_code = e.response.get("Error", {}).get("Code")
-                if error_code in ("ThrottlingException", "Throttling", "TooManyRequestsException") and attempt < max_attempts:
-                    time.sleep(delay_seconds)
-                    continue
-                raise
-
-            if not function_arn:
-                return response
-
-            matched_item = None
-            page = response or {}
-            while True:
-                for item in (page.get("FunctionVersions") or []):
-                    arn = item.get("FunctionArn") or ""
-                    if function_arn in arn:
-                        matched_item = item
-                        break
-                if matched_item:
-                    break
-
-                next_marker = page.get("NextMarker")
-                if not next_marker:
-                    break
-
-                page = self.lambda_client.list_function_versions_by_capacity_provider(
-                    CapacityProviderName=capacity_provider_name,
-                    Marker=next_marker,
-                )
-                last_response = page
-
-            if matched_item:
-                state = matched_item.get("State")
-                logger.info(f"{attempt}/{max_attempts} attempts: current state {state}, expect {function_state}")
-                if state == "Failed":
-                    raise RuntimeError(
-                        f"Function version [{matched_item.get('FunctionArn')}] entered Failed state under "
-                        f"capacity provider [{capacity_provider_name}]."
-                    )
-                if normalized_state == "active" and state == "Active":
-                    return last_response
-            else:
-                if normalized_state == "empty":
-                    return last_response
-
-            time.sleep(delay_seconds)
-
-        raise TimeoutError(
-            f"Timed out waiting for function [{function_arn}] to become {function_state} under capacity provider "
-            f"[{capacity_provider_name}] after {max_attempts} attempts."
-        )
 
     def wait_until_lambda_function_version_is_active(self, function_name, version):
         """

@@ -241,12 +241,6 @@ SETTINGS: Tuple[Setting, ...] = (
         extra={"items": {"type": "object"}},
     ),
     Setting(
-        "capacity_provider_config",
-        ("object", "null"),
-        "Lambda managed instances capacity provider configuration. Incompatible with VPC settings.",
-        default=None,
-    ),
-    Setting(
         "cache_cluster_enabled",
         ("boolean",),
         "Use an API Gateway cache cluster.",

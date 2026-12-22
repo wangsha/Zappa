@@ -257,14 +257,6 @@
             "type": "object"
           }
         },
-        "capacity_provider_config": {
-          "type": [
-            "object",
-            "null"
-          ],
-          "description": "Lambda managed instances capacity provider configuration. Incompatible with VPC settings.",
-          "default": null
-        },
         "cache_cluster_enabled": {
           "type": "boolean",
           "description": "Use an API Gateway cache cluster.",
