@@ -1298,9 +1298,6 @@ class Zappa:
             aws_kms_key_arn = ""
         if not layers:
             layers = []
-        if not architecture:
-            self.architecture = "x86_64"
-
 
         kwargs = dict(
             FunctionName=function_name,
@@ -1319,7 +1316,7 @@ class Zappa:
             SnapStart={"ApplyOn": snap_start if snap_start else "None"},
             Layers=layers,
             # zappa currently only supports a single architecture, and uses a str value internally
-            Architectures=[self.architecture],
+            Architectures=[architecture or self.architecture],
         )
         if not docker_image_uri:
             kwargs["Runtime"] = runtime
@@ -1421,7 +1418,7 @@ class Zappa:
         """
         logger.info("Updating Lambda function code..")
 
-        kwargs = dict(FunctionName=function_name, Publish=publish, Architectures=[architecture])
+        kwargs = dict(FunctionName=function_name, Publish=publish, Architectures=[architecture or self.architecture])
         if docker_image_uri:
             kwargs["ImageUri"] = docker_image_uri
         elif local_zip:

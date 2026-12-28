@@ -1886,6 +1886,23 @@ class TestZappa(unittest.TestCase):
             mock_client.create_alias.assert_not_called()
             mock_client.put_provisioned_concurrency_config.assert_not_called()
 
+    def test_lambda_architecture_defaults_to_instance_setting(self):
+        for requested, expected in ((None, "arm64"), ("x86_64", "x86_64")):
+            with self.subTest(requested=requested):
+                z = Zappa(load_credentials=False, architecture="arm64")
+                z.credentials_arn = "arn:aws:iam::123456789012:role/test"
+                z.lambda_client = mock.MagicMock()
+                z.wait_until_lambda_function_is_active = mock.MagicMock()
+                z.migrate_lambda_alias = mock.MagicMock()
+
+                z.create_lambda_function(
+                    bucket="bucket", s3_key="key", function_name="test", handler="handler", architecture=requested
+                )
+                z.update_lambda_function(bucket="bucket", s3_key="key", function_name="test", architecture=requested)
+
+                for call in (z.lambda_client.create_function, z.lambda_client.update_function_code):
+                    self.assertEqual(call.call_args.kwargs["Architectures"], [expected])
+
     def test_update_empty_aws_env_hash(self):
         z = Zappa()
         z.credentials_arn = object()
