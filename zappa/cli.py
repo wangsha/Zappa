@@ -1498,6 +1498,14 @@ class ZappaCLI:
         if not self._confirm("undeploy", "Are you sure you want to undeploy? [y/n] ", auto_confirm=no_confirm):
             return
 
+        if self.use_function_url and self.function_url_domains:
+            self.zappa.undeploy_function_url_domains(
+                self.lambda_name,
+                self.function_url_domains,
+                self.function_url_cloudfront_config,
+                route53=self.stage_config.get("route53_enabled", True),
+            )
+
         if self.use_alb:
             self.zappa.undeploy_lambda_alb(self.lambda_name)
 
@@ -2593,10 +2601,9 @@ class ZappaCLI:
         Register or update a domain certificate for this env.
         """
 
-        if not self.domain:
-            raise ClickException(
-                "Can't certify a domain without " + click.style("domain", fg="red", bold=True) + " configured!"
-            )
+        url_domains = self.function_url_domains if self.use_function_url else []
+        if not self.domain and not url_domains:
+            raise ClickException("Configure domain or function_url_domains before running certify.")
 
         if not self._confirm("certify", "Are you sure you want to certify? [y/n] ", auto_confirm=no_confirm):
             return
@@ -2619,13 +2626,16 @@ class ZappaCLI:
         cert_arn = self.stage_config.get("certificate_arn", None)
         base_path = self.stage_config.get("base_path", None)
 
+        if url_domains and not cert_arn and not self.function_url_cloudfront_config.get("ViewerCertificate"):
+            raise ClickException("Function URL domains require certificate_arn or a CloudFront ViewerCertificate.")
+
         # These are sensitive
         certificate_body = None
         certificate_private_key = None
         certificate_chain = None
 
         # Prepare for custom Let's Encrypt
-        if not cert_location and not cert_arn:
+        if not cert_location and not cert_arn and self.domain:
             if not account_key_location:
                 raise ClickException(
                     "Can't certify a domain without "
@@ -2649,7 +2659,7 @@ class ZappaCLI:
                 copyfile(account_key_location, os.path.join(gettempdir(), "account.key"))
 
         # Prepare for Custom SSL
-        elif not account_key_location and not cert_arn:
+        elif not account_key_location and not cert_arn and self.domain:
             if not cert_location or not cert_key_location or not cert_chain_location:
                 raise ClickException(
                     "Can't certify a domain without "
@@ -2671,12 +2681,12 @@ class ZappaCLI:
             with open(cert_chain_location) as f:
                 certificate_chain = f.read()
 
-        click.echo("Certifying domain " + click.style(self.domain, fg="green", bold=True) + "..")
+        click.echo("Certifying domain " + click.style(self.domain or ", ".join(url_domains), fg="green", bold=True) + "..")
 
         # Get cert and update domain.
 
         # Let's Encrypt
-        if not cert_location and not cert_arn:
+        if not cert_location and not cert_arn and self.domain:
             from .letsencrypt import get_cert_and_update_domain
 
             cert_success = get_cert_and_update_domain(self.zappa, self.lambda_name, self.api_stage, self.domain, manual)
@@ -2684,7 +2694,7 @@ class ZappaCLI:
         # Custom SSL / ACM
         else:
             route53 = self.stage_config.get("route53_enabled", True)
-            if self.use_apigateway:
+            if self.use_apigateway and self.domain:
                 if not self.zappa.get_domain_name(self.domain, route53=route53):
                     dns_name = self.zappa.create_domain_name(
                         domain_name=self.domain,
@@ -2718,22 +2728,16 @@ class ZappaCLI:
                         base_path=base_path,
                     )
 
-                cert_success = True
-
-            if self.use_function_url:
-                self.lambda_arn = self.zappa.get_lambda_function(function_name=self.lambda_name)
-                dns_name = self.zappa.update_lambda_function_url_domains(
-                    self.lambda_arn, self.function_url_domains, cert_arn, self.function_url_cloudfront_config
-                )
-                if route53:
-                    for domain in self.function_url_domains:
-                        self.zappa.update_route53_records(domain, dns_name)
-                print(
-                    "Created a new domain name with supplied certificate. "
-                    "Please note that it can take up to 40 minutes for this domain to be "
-                    "created and propagated through AWS, but it requires no further work on your part."
-                )
             cert_success = True
+
+        if url_domains:
+            dns_name = self.zappa.update_lambda_function_url_domains(
+                self.lambda_name, url_domains, cert_arn, self.function_url_cloudfront_config
+            )
+            click.echo(f"CloudFront domain for Function URL: {dns_name}")
+            if self.stage_config.get("route53_enabled", True):
+                for domain in url_domains:
+                    self.zappa.update_route53_records(domain, dns_name)
 
         if cert_success:
             click.echo("Certificate " + click.style("updated", fg="green", bold=True) + "!")

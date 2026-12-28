@@ -46,6 +46,7 @@
   - [SSL Certification](#ssl-certification)
     - [Deploying to a Domain With AWS Certificate Manager](#deploying-to-a-domain-with-aws-certificate-manager)
     - [Deploying to a Domain With a Let's Encrypt Certificate (DNS Auth)](#deploying-to-a-domain-with-a-lets-encrypt-certificate-dns-auth)
+    - [Custom domains for Lambda Function URLs](#custom-domains-for-lambda-function-urls)
     - [Deploying to a Domain With a Let's Encrypt Certificate (HTTP Auth)](#deploying-to-a-domain-with-a-lets-encrypt-certificate-http-auth)
     - [Deploying to a Domain With Your Own SSL Certs](#deploying-to-a-domain-with-your-own-ssl-certs)
 - [Executing in Response to AWS Events](#executing-in-response-to-aws-events)
@@ -808,6 +809,24 @@ Amazon provides their own free alternative to Let's Encrypt called [AWS Certific
 #### Deploying to a Domain With a Let's Encrypt Certificate (DNS Auth)
 
 If you want to use Zappa on a domain with a free Let's Encrypt certificate using automatic Route 53 based DNS Authentication, you can follow [this handy guide](https://github.com/zappa/Zappa/blob/master/docs/domain_with_free_ssl_dns.md).
+
+#### Custom domains for Lambda Function URLs
+
+Enable `function_url_enabled`, set `function_url_domains` to a list of hostnames, and
+supply a CloudFront-compatible `certificate_arn` covering those names. You can also
+supply a `ViewerCertificate` through `function_url_cloudfront_config`. A separate
+API Gateway `domain` is optional. After deploying, run `zappa certify` to create
+the CloudFront distribution. Run it again to update the aliases or certificate.
+
+With `route53_enabled` set to `false`, manage DNS yourself. When changing aliases,
+remove obsolete DNS records separately. Keep the current aliases in your settings
+through `zappa undeploy` so Zappa can identify the dedicated distribution. Undeploy
+removes matching Route 53 records when enabled, disables the distribution, waits
+for CloudFront to deploy the change, then deletes the distribution. Shared origins
+or mismatched aliases stop cleanup for review.
+
+The deployment credentials need permission to read the Function URL, list and
+manage CloudFront distributions, and read and change Route 53 records if enabled.
 
 #### Deploying to a Domain With a Let's Encrypt Certificate (HTTP Auth)
 

@@ -22,6 +22,7 @@ import zipfile
 from io import open
 from pathlib import Path
 from typing import Iterable, Optional
+from urllib.parse import urlparse
 
 import boto3
 import botocore
@@ -299,6 +300,7 @@ class Zappa:
             self.iam = self.boto_resource("iam")
             self.cloudwatch = self.boto_client("cloudwatch")
             self.route53 = self.boto_client("route53")
+            self.cloudfront_client = self.boto_client("cloudfront")
             self.sns_client = self.boto_client("sns")
             self.cf_client = self.boto_client("cloudformation")
             self.dynamodb_client = self.boto_client("dynamodb")
@@ -1970,14 +1972,26 @@ class Zappa:
     ##
     # Cloudfront distribution
     ##
-    def update_lambda_function_url_domains(self, function_name, function_url_domains, certificate_arn, cloudfront_config):
-        response = self.lambda_client.list_function_url_configs(FunctionName=function_name, MaxItems=50)
-        if not response.get("FunctionUrlConfigs", []):
-            print("no function url configured on lambda, skip setting custom domains")
-        url = response["FunctionUrlConfigs"][0]["FunctionUrl"]
-        import urllib
+    def _function_url_distribution(self, hostname, reference):
+        """Find a dedicated distribution by its Lambda origin and immutable caller reference."""
+        for page in self.cloudfront_client.get_paginator("list_distributions").paginate():
+            for item in page["DistributionList"].get("Items", []):
+                if not any(origin["DomainName"] == hostname for origin in item["Origins"]["Items"]):
+                    continue
+                response = self.cloudfront_client.get_distribution(Id=item["Id"])
+                config = response["Distribution"]["DistributionConfig"]
+                if config["CallerReference"] != reference:
+                    continue
+                origins = config["Origins"]["Items"]
+                if len(origins) != 1 or origins[0]["DomainName"] != hostname:
+                    raise ValueError("Refusing to modify a shared or changed CloudFront distribution")
+                return response
+        return None
 
-        url = urllib.parse.urlparse(url)
+    def update_lambda_function_url_domains(self, function_name, function_url_domains, certificate_arn, cloudfront_config):
+        """Create or update the distribution for the unqualified Function URL."""
+        response = self.lambda_client.get_function_url_config(FunctionName=function_name)
+        url = urlparse(response["FunctionUrl"])
 
         NULL_CONFIG = {"Quantity": 0, "Items": []}
 
@@ -2042,38 +2056,76 @@ class Zappa:
             }
 
         config.update(cloudfront_config)
-        distributions = self.cloudfront_client.list_distributions()
-        distributions = [
-            item
-            for item in distributions["DistributionList"]["Items"]
-            if url.hostname in [origin["DomainName"] for origin in item["Origins"]["Items"]]
-        ]
-
-        if not distributions:
+        distribution = self._function_url_distribution(url.hostname, config["CallerReference"])
+        if distribution is None:
             response = self.cloudfront_client.create_distribution(DistributionConfig=config)
-            if response["ResponseMetadata"]["HTTPStatusCode"] == 201:
-                print(
-                    "created cloudfront distribution for {}. It will take a while for the change to be deployed.".format(
-                        function_url_domains
-                    )
-                )
-                return response["Distribution"]["DomainName"]
         else:
-            id = distributions[0]["Id"]
-            distribution = self.cloudfront_client.get_distribution(Id=id)
-            new_config = distribution["Distribution"]["DistributionConfig"]
-            new_config.update(config)
-
+            current = distribution["Distribution"]
+            config.pop("CallerReference")
             response = self.cloudfront_client.update_distribution(
-                DistributionConfig=new_config, Id=id, IfMatch=distribution["ETag"]
+                DistributionConfig={**current["DistributionConfig"], **config},
+                Id=current["Id"],
+                IfMatch=distribution["ETag"],
             )
-            if response["ResponseMetadata"]["HTTPStatusCode"] == 200:
-                print(
-                    "update cloudfront distribution for {}. It will take a while for the change to be deployed.".format(
-                        function_url_domains
-                    )
-                )
-                return response["Distribution"]["DomainName"]
+        return response["Distribution"]["DomainName"]
+
+    def undeploy_function_url_domains(self, function_name, domains, cloudfront_config, route53=True):
+        """Remove only the dedicated distribution and DNS records still pointing to it."""
+        try:
+            url = self.lambda_client.get_function_url_config(FunctionName=function_name)["FunctionUrl"]
+        except ClientError as exc:
+            if exc.response["Error"]["Code"] == "ResourceNotFoundException":
+                return
+            raise
+
+        reference = cloudfront_config.get("CallerReference", "zappa-create-function-url-custom-domain-" + function_name)
+        response = self._function_url_distribution(urlparse(url).hostname, reference)
+        if response is None:
+            return
+
+        distribution = response["Distribution"]
+        config = distribution["DistributionConfig"]
+        if set(config["Aliases"].get("Items", [])) != set(domains):
+            raise ValueError("CloudFront aliases differ from function_url_domains. Check the distribution before undeploying.")
+
+        if route53:
+            for domain in domains:
+                self._remove_function_url_record(domain, distribution["DomainName"])
+
+        distribution_id = distribution["Id"]
+        if config["Enabled"]:
+            response = self.cloudfront_client.update_distribution(
+                Id=distribution_id, DistributionConfig={**config, "Enabled": False}, IfMatch=response["ETag"]
+            )
+        self.cloudfront_client.get_waiter("distribution_deployed").wait(Id=distribution_id)
+        self.cloudfront_client.delete_distribution(Id=distribution_id, IfMatch=response["ETag"])
+
+    def _remove_function_url_record(self, domain, target):
+        """Delete a matching simple alias or CNAME without touching other routing policies."""
+        zone = self.get_hosted_zone_id_for_domain(domain)
+        if not zone:
+            return
+        apex = self.route53.get_hosted_zone(Id=zone)["HostedZone"]["Name"].rstrip(".")
+        record_type = "A" if domain.rstrip(".").lower() == apex.lower() else "CNAME"
+        records = self.route53.list_resource_record_sets(
+            HostedZoneId=zone, StartRecordName=domain, StartRecordType=record_type, MaxItems="1"
+        )["ResourceRecordSets"]
+        if not records:
+            return
+        record = records[0]
+        if record["Name"].rstrip(".").lower() != domain.rstrip(".").lower() or record["Type"] != record_type:
+            return
+        if "SetIdentifier" in record or "TrafficPolicyInstanceId" in record:
+            return
+        if record_type == "A":
+            destination = record.get("AliasTarget", {}).get("DNSName", "")
+        else:
+            values = record["ResourceRecords"]
+            destination = values[0]["Value"] if len(values) == 1 else ""
+        if destination.rstrip(".").lower() == target.rstrip(".").lower():
+            self.route53.change_resource_record_sets(
+                HostedZoneId=zone, ChangeBatch={"Changes": [{"Action": "DELETE", "ResourceRecordSet": record}]}
+            )
 
     ##
     # Application load balancer
