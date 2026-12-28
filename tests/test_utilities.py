@@ -16,6 +16,7 @@ from zappa.utilities import (
     EventSourceMappingMixin,
     InvalidAwsLambdaName,
     S3EventSource,
+    SNSEventSource,
     add_event_source,
     conflicts_with_a_neighbouring_module,
     contains_python_files_or_subdirs,
@@ -593,3 +594,58 @@ class TestMergeSnsFilterPolicies(unittest.TestCase):
     def test_both_empty(self):
         result = merge_sns_filter_policies({}, {})
         self.assertIsNone(result)
+
+
+class TestSNSEventSourceUpdate(unittest.TestCase):
+    FUNCTION_ARN = "arn:aws:lambda:us-east-1:123456789012:function:app"
+
+    def update(self, filters=None, existing=None, read_error=None):
+        """Run update() and return the SNS client it used."""
+        config = {"arn": "arn:aws:sns:us-east-1:123456789012:topic"}
+        if filters:
+            config["filters"] = filters
+        sns = mock.Mock()
+        sns.list_subscriptions_by_topic.return_value = {
+            "Subscriptions": [{"Endpoint": self.FUNCTION_ARN, "SubscriptionArn": "subscription"}]
+        }
+        if read_error:
+            sns.get_subscription_attributes.side_effect = botocore.exceptions.ClientError(
+                {"Error": {"Code": read_error, "Message": "denied"}}, "GetSubscriptionAttributes"
+            )
+        else:
+            attributes = {"FilterPolicy": json.dumps(existing)} if existing else {}
+            sns.get_subscription_attributes.return_value = {"Attributes": attributes}
+        session = mock.Mock()
+        session.client.side_effect = {"sns": sns, "lambda": mock.Mock()}.get
+        SNSEventSource(session, config).update(self.FUNCTION_ARN)
+        return sns
+
+    def test_no_filters_without_permission_logs_no_error(self):
+        with mock.patch("zappa.utilities.LOG") as log:
+            sns = self.update(read_error="AuthorizationError")
+        log.exception.assert_not_called()
+        sns.set_subscription_attributes.assert_not_called()
+
+    def test_no_filters_with_another_error_is_logged(self):
+        with self.assertLogs("zappa.utilities", level="ERROR"):
+            sns = self.update(read_error="InternalError")
+        sns.set_subscription_attributes.assert_not_called()
+
+    def test_filters_without_permission_keep_the_existing_policy(self):
+        with self.assertLogs("zappa.utilities", level="ERROR"):
+            sns = self.update(filters={"store": ["A"]}, read_error="AuthorizationError")
+        sns.set_subscription_attributes.assert_not_called()
+
+    def test_unchanged_policy_is_not_written(self):
+        self.update().set_subscription_attributes.assert_not_called()
+
+    def test_removed_filters_clear_the_existing_policy(self):
+        sns = self.update(existing={"store": ["A"]})
+        sns.set_subscription_attributes.assert_called_once_with(
+            SubscriptionArn="subscription", AttributeName="FilterPolicy", AttributeValue=""
+        )
+
+    def test_filters_are_merged_with_the_existing_policy(self):
+        sns = self.update(filters={"store": ["B"]}, existing={"store": ["A"]})
+        written = json.loads(sns.set_subscription_attributes.call_args.kwargs["AttributeValue"])
+        self.assertEqual(sorted(written["store"]), ["A", "B"])

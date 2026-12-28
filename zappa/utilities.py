@@ -664,11 +664,18 @@ class SNSEventSource(BaseEventSource):
             attrs = self._sns.get_subscription_attributes(SubscriptionArn=subscription["SubscriptionArn"])
             existing_policy_str = attrs.get("Attributes", {}).get("FilterPolicy")
             existing_policy = json.loads(existing_policy_str) if existing_policy_str else None
-        except Exception:
-            LOG.exception("Unable to get existing SNS filter policy")
-            existing_policy = None
+        except Exception as e:
+            # Without the existing policy a write could erase it, so leave the subscription unchanged.
+            error_code = e.response["Error"]["Code"] if isinstance(e, botocore.exceptions.ClientError) else None
+            if not self.filters and error_code in ("AuthorizationError", "AccessDenied", "AccessDeniedException"):
+                LOG.debug("Not permitted to read the SNS filter policy; no filters are configured")
+            else:
+                LOG.exception("Unable to get existing SNS filter policy")
+            return
 
         merged = merge_sns_filter_policies(existing_policy, self.filters)
+        if merged == existing_policy:
+            return
         try:
             if merged is None:
                 self._sns.set_subscription_attributes(
