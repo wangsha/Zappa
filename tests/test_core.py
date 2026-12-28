@@ -570,13 +570,14 @@ class TestZappa(unittest.TestCase):
             "AWS_DEFAULT_REGION": "us-west-1",
         }
         with mock.patch.dict("os.environ", creds):
-            z.aws_region = None
+            # The configured region wins over AWS_DEFAULT_REGION.
+            z.aws_region = "eu-west-1"
             z.load_credentials()
             loaded_creds = z.boto_session._session.get_credentials()
 
         self.assertEqual(loaded_creds.access_key, "AK123")
         self.assertEqual(loaded_creds.secret_key, "JKL456")
-        self.assertEqual(z.boto_session.region_name, "us-west-1")
+        self.assertEqual(z.boto_session.region_name, "eu-west-1")
 
     def test_create_api_gateway_routes_with_different_auth_methods(self):
         z = Zappa()
