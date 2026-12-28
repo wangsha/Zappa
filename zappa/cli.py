@@ -263,9 +263,6 @@ class ZappaCLI:
 
         desc = "Zappa - Deploy Python applications to AWS Lambda" " and API Gateway.\n"
         parser = argparse.ArgumentParser(description=desc)
-        from importlib.metadata import version
-
-        zappa_version = version("zappa")
         parser.add_argument(
             "-v",
             "--version",
