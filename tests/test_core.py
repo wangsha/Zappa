@@ -20,6 +20,7 @@ from pathlib import Path
 from subprocess import check_output
 from urllib.parse import parse_qs
 
+import boto3
 import botocore
 import botocore.stub
 import flask
@@ -5846,6 +5847,15 @@ class TestEventPermission(unittest.TestCase):
         with self.assertRaises(botocore.exceptions.ClientError):
             self.zappa.create_event_permission("worker", "sns.amazonaws.com", self.topic)
         self.client.get_policy.assert_not_called()
+
+
+class TestLambdaClientTimeouts(unittest.TestCase):
+    def test_upload_survives_a_stalled_connection(self):
+        # botocore applies connect_timeout to every write, so a short one aborts slow code uploads.
+        session = boto3.Session(aws_access_key_id="x", aws_secret_access_key="x", region_name="us-east-1")
+        config = Zappa(boto_session=session, aws_region="us-east-1").lambda_client.meta.config
+        self.assertEqual(config.connect_timeout, 60)
+        self.assertEqual(config.read_timeout, 900)
 
 
 class TestUpdateCognito(unittest.TestCase):

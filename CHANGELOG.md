@@ -12,6 +12,7 @@
   - Which attributes are preserved depends on the installed `botocore` version; upgrade `botocore` to carry over newer Cognito user pool settings.
 * Fix `zappa update` logging SNS filter errors when the deploying user may not read subscription attributes and no filters are configured
   - The filter policy is written only when it changes, and is left as it is when it cannot be read; previously a failed read erased it.
+* Fix `zappa deploy` and `zappa update` failing with `Connection was closed` when a code upload stalls for more than 5 seconds; the limit is now 60 seconds
 * Fix `starting_position` being ignored for DynamoDB and Kinesis event sources, where Lambda requires it; the default is `LATEST`
 
 ## 0.63.1

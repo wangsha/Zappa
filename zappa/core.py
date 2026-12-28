@@ -282,7 +282,8 @@ class Zappa:
         # Related: https://github.com/Miserlou/Zappa/issues/205
         long_config_dict = {
             "region_name": aws_region,
-            "connect_timeout": 5,
+            # Also limits each write while uploading code, so slow connections need more than a few seconds.
+            "connect_timeout": 60,
             "read_timeout": 900,
         }
         long_config = botocore.client.Config(**long_config_dict)
