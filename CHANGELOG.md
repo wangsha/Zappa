@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+* Add opt-in `asgi_lifespan` startup once per Lambda execution environment and reuse the event loop across warm requests (#1486)
 * Package metadata: licence classifier is MIT, matching `LICENSE`; add `project_urls` and `keywords` (part of #1525)
 * Fix `zappa deploy` not attaching the stage's Cognito triggers to the user pool; only `zappa update` did (#1532)
 * Fix `update_cognito` dropping newly configured triggers when the user pool already has a `LambdaConfig` (#1494)
@@ -9,6 +10,7 @@
   - `CustomEmailSender_*` and `CustomSMSSender_*` sources stop `zappa deploy` and `zappa update` with a message naming the source instead of failing in botocore or being dropped.
 * Fix `update_cognito` resetting user pool settings such as `DeletionProtection` and `AccountRecoverySetting`; every attribute accepted by the installed `botocore`'s `UpdateUserPool` model (including mapping `Name` to `PoolName`) is now copied from the pool (#1496)
   - Which attributes are preserved depends on the installed `botocore` version; upgrade `botocore` to carry over newer Cognito user pool settings.
+* Fix `starting_position` being ignored for DynamoDB and Kinesis event sources, where Lambda requires it; the default is `LATEST`
 
 ## 0.63.1
 
