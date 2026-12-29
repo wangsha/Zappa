@@ -2,9 +2,9 @@ name: CI
 
 on: # yamllint disable-line rule:truthy
   pull_request:
-    branches: ["master"]
+    branches: ["master", "main"]
   push:
-    branches: ["master"]
+    branches: ["master", "main"]
 
 jobs:
   test:
