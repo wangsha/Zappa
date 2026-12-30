@@ -34,6 +34,16 @@ from botocore.exceptions import ClientError
 from setuptools import find_packages
 from tqdm import tqdm
 
+from .packaging import (
+    HANDLER_HEADROOM,
+    MAX_UNZIPPED_SIZE,
+    PackagingError,
+    add_bytecode,
+    check_binaries,
+    folder_size,
+    replace_platform_packages,
+    uv_project,
+)
 from .utilities import (
     DEFAULT_EFS_MOUNT_POINT,
     add_event_source,
@@ -509,10 +519,19 @@ class Zappa:
         output=None,
         disable_progress=False,
         archive_format="zip",
+        lambda_platform_packages=False,
+        include_bytecode=False,
+        include_site_packages=True,
+        layer_size=0,
     ) -> str:
         """
         Create a Lambda-ready zip file of the current virtualenvironment and working directory.
         Returns path to that file.
+
+        `lambda_platform_packages` installs the Linux builds locked in `uv.lock` and refuses other binaries.
+        `include_bytecode` adds `.pyc` files, whatever `exclude` says about them.
+        `include_site_packages` is False when a layer provides the dependencies.
+        `layer_size` is the unzipped size of that layer, which counts towards the same limit.
         """
         # Validate archive_format
         if archive_format not in ["zip", "tarball"]:
@@ -636,7 +655,9 @@ class Zappa:
             site_packages = venv / "lib" / get_venv_from_python_version() / "site-packages"
         egg_links.extend(list(site_packages.glob("*.egg-link")))
 
-        if minify:
+        if not include_site_packages:
+            egg_links = []
+        elif minify:
             excludes: list[str] = ZIP_EXCLUDES + exclude  # type: ignore
             copytree(
                 site_packages.resolve(),
@@ -650,7 +671,7 @@ class Zappa:
 
         # We may have 64-bin specific packages too.
         site_packages_64 = venv / "lib" / get_venv_from_python_version() / "site-packages" / "64"
-        if site_packages_64.exists():
+        if include_site_packages and site_packages_64.exists():
             egg_links.extend(list(site_packages_64.glob("*.egg-link")))
             if minify:
                 excludes: list[str] = ZIP_EXCLUDES + exclude  # type: ignore
@@ -667,10 +688,18 @@ class Zappa:
         if egg_links:
             self.copy_editable_packages(egg_links, temp_package_path)
 
+        locked_by_uv = lambda_platform_packages and uv_project(cwd)
+        if locked_by_uv:
+            replaced = replace_platform_packages(
+                temp_package_path, cwd, self.runtime, str(self.architecture), ZIP_EXCLUDES + exclude if minify else []
+            )
+            if replaced:
+                logger.info(f"Installed {self.architecture} Linux builds of: {', '.join(replaced)}")
+
         copytree(temp_package_path, temp_project_path, metadata=False, symlinks=False)
 
         # Then the pre-compiled packages..
-        if use_precompiled_packages:
+        if use_precompiled_packages and include_site_packages and not locked_by_uv:
             logger.info("Downloading and installing dependencies..")
             installed_packages = self.get_installed_packages(site_packages, site_packages_64)
 
@@ -713,6 +742,23 @@ class Zappa:
                     shutil.rmtree(path)
                 else:
                     logger.warning(f"WARNING - missing expected: {path.resolve()}")
+
+        if lambda_platform_packages:
+            check_binaries(temp_project_path, str(self.architecture))
+
+        size_limit = MAX_UNZIPPED_SIZE
+        if layer_size:
+            size_limit -= layer_size + HANDLER_HEADROOM
+        if include_bytecode:
+            # The slim handler extracts the project to a folder in /tmp.
+            add_bytecode(temp_project_path, self.runtime, "/var/task" if archive_format == "zip" else "/tmp", size_limit)
+        if layer_size:
+            size = folder_size(temp_project_path)
+            if size > size_limit:
+                raise PackagingError(
+                    f"The application ({size / 1e6:.0f} MB) and its dependency layer ({layer_size / 1e6:.0f} MB) "
+                    "take more than the 262 MB that Lambda allows."
+                )
 
         # Then archive it all up..
         if archive_format == "zip":
@@ -779,6 +825,8 @@ class Zappa:
             # Create python init file if it does not exist
             # Only do that if there are sub folders or python files and does not conflict with a neighbouring module
             # Related: https://github.com/Miserlou/Zappa/issues/766
+            if os.path.basename(root) == "__pycache__":
+                continue
             if not contains_python_files_or_subdirs(root):
                 # if the directory does not contain any .py file at any level, we can skip the rest
                 dirs[:] = [d for d in dirs if d != root]
