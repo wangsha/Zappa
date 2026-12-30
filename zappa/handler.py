@@ -1123,6 +1123,19 @@ def keep_warm_callback(event, context):
     # be triggered.
 
 
+def load_app_on_import():
+    """
+    Whether to load the app while Lambda starts, when it has more CPU, or during the first request.
+    `INSTANTIATE_LAMBDA_HANDLER_ON_IMPORT` decides when it is set.
+    """
+    value = os.environ.get("INSTANTIATE_LAMBDA_HANDLER_ON_IMPORT", "").strip().lower()
+    if value:
+        return value not in ("false", "0", "no", "off")
+    # Only Lambda sets this, so importing this module anywhere else loads nothing.
+    # With SnapStart, connections and random values made while loading would be shared by every restored copy.
+    return os.environ.get("AWS_LAMBDA_INITIALIZATION_TYPE", "snap-start") != "snap-start"
+
+
 global_handler = None
-if os.environ.get("INSTANTIATE_LAMBDA_HANDLER_ON_IMPORT"):
+if load_app_on_import():
     global_handler = LambdaHandler()
