@@ -38,6 +38,8 @@
   - [Undeploy](#undeploy)
   - [Package](#package)
     - [How Zappa Makes Packages](#how-zappa-makes-packages)
+      - [Projects locked with uv](#projects-locked-with-uv)
+      - [Dependency layer](#dependency-layer)
   - [Template](#template)
   - [Status](#status)
   - [Tailing Logs](#tailing-logs)
