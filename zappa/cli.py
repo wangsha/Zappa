@@ -46,6 +46,7 @@ from .core import (
     SNAPSTART_LAMBDA_ALIAS,
     Zappa,
 )
+from .packaging import DependencyLayer, PackagingError, attach_layers
 from .settings_checks import (
     check_load_settings_rules,
     check_stage,
@@ -161,6 +162,8 @@ class ZappaCLI:
     additional_text_mimetypes = None
     tags = []  # type: ignore[var-annotated]
     layers = None
+    dependency_layer: Union[bool, Dict[str, Any]] = False
+    dependency_layer_arn: Optional[str] = None
     use_function_url = False
     architecture = None
 
@@ -956,6 +959,7 @@ class ZappaCLI:
                 self.execute_prebuild_script()
 
             # Create the Lambda Zip
+            self.publish_dependency_layer()
             self.create_package()
             self.callback("zip")
 
@@ -992,6 +996,9 @@ class ZappaCLI:
                 handler_file = self.handler_path
             else:
                 handler_file = self.zip_path
+
+        elif source_zip:
+            self.publish_dependency_layer()
 
         # Fixes https://github.com/Miserlou/Zappa/issues/613
         try:
@@ -1226,6 +1233,7 @@ class ZappaCLI:
                         )
 
             # Create the Lambda Zip,
+            self.publish_dependency_layer()
             if not no_upload:
                 self.create_package()
                 self.callback("zip")
@@ -1264,6 +1272,11 @@ class ZappaCLI:
                     handler_file = self.handler_path
                 else:
                     handler_file = self.zip_path
+
+        if source_zip:
+            self.publish_dependency_layer()
+        if self.dependency_layer_arn:
+            attach_layers(self.zappa.lambda_client, self.lambda_name, self.layers)
 
         # Register the Lambda function with that zip as the source
         # You'll also need to define the path to your lambda_handler code.
@@ -1323,6 +1336,9 @@ class ZappaCLI:
             wait=False,
             architecture=self.architecture,
         )
+
+        if self.dependency_layer_arn:
+            self.get_dependency_layer().prune(self.zappa.lambda_client, self.dependency_layer_arn)
 
         # Finally, delete the local copy our zip package
         if not source_zip and not no_upload and not docker_image_uri:
@@ -2973,6 +2989,9 @@ class ZappaCLI:
         self.xray_tracing = self.stage_config.get("xray_tracing", False)
         self.desired_role_arn = self.stage_config.get("role_arn")
         self.layers = self.stage_config.get("layers", None)
+        self.dependency_layer = self.stage_config.get("dependency_layer", False)
+        if self.dependency_layer and self.stage_config.get("slim_handler", False):
+            raise ClickException("`dependency_layer` cannot be used with `slim_handler`.")
         self.additional_text_mimetypes = self.stage_config.get("additional_text_mimetypes", None)
 
         # Load ALB-related settings
@@ -3168,7 +3187,44 @@ class ZappaCLI:
                     "Please configure your zappa_settings file, use 'zappa init', or set ZAPPA_ environment variables."
                 )
 
+    def get_dependency_layer(self) -> DependencyLayer:
+        """The layer built from this project's uv.lock. Stages such as `live` and `live-eu` share one."""
+        options = self.dependency_layer if isinstance(self.dependency_layer, dict) else {}
+        group = str(self.api_stage).split("-")[0]
+        try:
+            return DependencyLayer(
+                name=options.get("name", "{}-{}".format(self.project_name, group)),
+                project=Path.cwd(),
+                runtime=self.runtime,
+                architecture=str(self.architecture),
+                exclude=options.get("exclude", []),
+                bytecode=self.stage_config.get("include_bytecode", True),
+            )
+        except PackagingError as error:
+            raise ClickException(str(error))
+
+    def publish_dependency_layer(self) -> None:
+        """Build the dependency layer if it changed, and use it with the configured layers."""
+        if not self.dependency_layer:
+            return
+        layer = self.get_dependency_layer()
+        try:
+            arn = layer.publish(self.zappa.lambda_client, self.zappa.s3_client, self.s3_bucket_name)  # type: ignore
+        except PackagingError as error:
+            raise ClickException(str(error))
+        configured: List[str] = self.layers or []
+        others = [other for other in configured if other.rsplit(":", 1)[0] != arn.rsplit(":", 1)[0]]
+        self.layers = [*others, arn]
+        self.dependency_layer_arn = arn
+        click.echo("Dependency layer: " + click.style(arn, bold=True))
+
     def create_package(self, output=None, use_zappa_release: Optional[str] = None):
+        try:
+            self._create_package(output, use_zappa_release)
+        except PackagingError as error:
+            raise ClickException(str(error))
+
+    def _create_package(self, output=None, use_zappa_release: Optional[str] = None):
         """
         Ensure that the package can be properly configured,
         and then create it.
@@ -3191,6 +3247,8 @@ class ZappaCLI:
                 exclude_glob=self.stage_config.get("exclude_glob", []),
                 disable_progress=self.disable_progress,
                 archive_format="tarball",
+                lambda_platform_packages=self.stage_config.get("lambda_platform_packages", True),
+                include_bytecode=self.stage_config.get("include_bytecode", True),
             )
 
             # Make sure the normal venv is not included in the handler's zip
@@ -3219,6 +3277,9 @@ class ZappaCLI:
                 exclude_glob=self.stage_config.get("exclude_glob", []),
                 output=output,
                 disable_progress=self.disable_progress,
+                lambda_platform_packages=self.stage_config.get("lambda_platform_packages", True),
+                include_bytecode=self.stage_config.get("include_bytecode", True),
+                include_site_packages=not self.dependency_layer,
             )
 
             # Warn if this is too large for Lambda.

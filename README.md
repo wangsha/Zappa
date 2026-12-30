@@ -679,6 +679,35 @@ It also skips certain unnecessary files, and ignores any .py files if .pyc files
 
 In addition, Zappa will also automatically set the correct execution permissions, configure package settings, and create a unique, auditable package manifest file.
 
+##### Projects locked with uv
+
+When the project folder has a `uv.lock` file and `uv` is installed, Zappa checks the packages in your virtual environment. Any built for another platform, such as macOS, are replaced with the locked Linux build for the function's `runtime` and `architecture`. This replaces the `manylinux` lookup above, and `use_precompiled_packages` has no effect. Packaging stops if a library still cannot run on Lambda.
+
+Zappa also adds `.pyc` files, because Lambda cannot save them and would otherwise compile every module on each cold start. This needs the same Python version as the function's `runtime`.
+
+Set `lambda_platform_packages` or `include_bytecode` to `false` to turn either off.
+
+##### Dependency layer
+
+With `"dependency_layer": true`, Zappa puts the runtime dependencies from `uv.lock` in a Lambda layer and leaves them out of the application package. The layer is rebuilt only when the dependencies change. There is no need to list the layer in `layers`, or its packages in `exclude` or `exclude_glob`. Other layers in `layers` stay attached.
+
+```javascript
+{
+    "live": {
+        "dependency_layer": {
+            "exclude": ["boto3", "botocore", "s3transfer"], // Optional. Use the versions Lambda provides.
+            "name": "my-project-live" // Optional. Default: <project_name>-<stage name up to the first "-">.
+        }
+    }
+}
+```
+
+The layer is named `<name>-Arm64` or `<name>-X86` and uploaded to `<name>/layers/` in `s3_bucket`. Stages such as `live` and `live-eu` share a name, and each region has its own versions. The deploying user needs `lambda:ListLayerVersions`, `lambda:PublishLayerVersion`, `lambda:GetLayerVersion` and `lambda:DeleteLayerVersion` on the layer, and `s3:GetObject` and `s3:PutObject` on that path.
+
+- Every dependency needs a Linux wheel or must be pure Python.
+- `slim_handler` cannot be used with it.
+- Older layer versions are deleted after an update, so `zappa rollback` restores the code but not the dependencies it was deployed with.
+
 To further reduce the final package file size, you can:
 
 - Set `slim_handler` to `True` to upload a small handler to Lambda and the rest of the package to S3. For more details, see the [merged pull request](https://github.com/Miserlou/Zappa/pull/548) and the [discussion in the original issue](https://github.com/Miserlou/Zappa/issues/510). See also: [Large Projects](#large-projects).
@@ -1274,6 +1303,7 @@ to change Zappa's behavior. Use these at your own risk!
         "cors": false, // Enable Cross-Origin Resource Sharing. Default false. If true, simulates the "Enable CORS" button on the API Gateway console. Can also be a dictionary specifying lists of "allowed_headers", "allowed_methods", and string of "allowed_origin"
         "dead_letter_arn": "arn:aws:<sns/sqs>:::my-topic/queue", // Optional Dead Letter configuration for when Lambda async invoke fails thrice
         "debug": true, // Print Zappa configuration errors tracebacks in the 500. Default true.
+        "dependency_layer": false, // Put the dependencies from uv.lock in a Lambda layer. See [Dependency layer](#dependency-layer). Default false.
         "delete_local_zip": true, // Delete the local zip archive after code updates. Default true.
         "delete_s3_zip": true, // Delete the s3 zip archive. Default true.
         "django_settings": "your_project.production_settings", // The modular path to your Django project's settings. For Django projects only.
@@ -1318,6 +1348,8 @@ to change Zappa's behavior. Use these at your own risk!
         "keep_warm_expression": "rate(4 minutes)", // How often to execute the keep-warm, in cron and rate format. Default 4 minutes.
         "lambda_description": "Your Description", // However you want to describe your project for the AWS console. Default "Zappa Deployment".
         "lambda_handler": "your_custom_handler", // The name of Lambda handler. Default: handler.lambda_handler
+        "include_bytecode": true, // Add .pyc files to speed up cold starts. Default true.
+        "lambda_platform_packages": true, // Install Linux builds from uv.lock and refuse libraries that cannot run on Lambda. Default true.
         "layers": ["arn:aws:lambda:<region>:<account_id>:layer:<layer_name>:<layer_version>"], // optional lambda layers
         "lambda_concurrency": 10, // Sets the maximum number of simultaneous executions for a function, and reserves capacity for that concurrency level. Default is None. If `provisioned_concurrency` is also set, it cannot exceed this value.
         "lets_encrypt_key": "s3://your-bucket/account.key", // Let's Encrypt account key path. Can either be an S3 path or a local file path.

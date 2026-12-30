@@ -403,6 +403,28 @@
           "description": "Return Zappa configuration error tracebacks in 500 responses.",
           "default": true
         },
+        "dependency_layer": {
+          "type": [
+            "boolean",
+            "object"
+          ],
+          "description": "Put the runtime dependencies from uv.lock in a Lambda layer that Zappa builds, attaches and prunes.",
+          "default": false,
+          "properties": {
+            "exclude": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "Packages to leave out, such as those Lambda already provides."
+            },
+            "name": {
+              "type": "string",
+              "description": "Start of the layer name and S3 key. Default is <project_name>-<first part of the stage name>."
+            }
+          },
+          "additionalProperties": false
+        },
         "delete_local_zip": {
           "type": "boolean",
           "description": "Delete the local zip archive after code updates.",
@@ -620,6 +642,16 @@
           "type": "string",
           "description": "Lambda handler path.",
           "default": "handler.lambda_handler"
+        },
+        "include_bytecode": {
+          "type": "boolean",
+          "description": "Add .pyc files so that cold starts do not compile every module, whatever `exclude` says about them.",
+          "default": true
+        },
+        "lambda_platform_packages": {
+          "type": "boolean",
+          "description": "Install the Linux builds locked in uv.lock, and refuse to package libraries that cannot run on Lambda.",
+          "default": true
         },
         "layers": {
           "type": [

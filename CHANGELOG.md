@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+* Add `.pyc` files to packages by default, so cold starts do not compile every module. Turn off with `include_bytecode`
+  - They are added even when `exclude` lists `*.pyc`, and left out when they would take the package over Lambda's size limit.
+* Install the Linux builds locked in `uv.lock` when the virtual environment holds packages for another platform, and refuse libraries that cannot run on Lambda. Turn off with `lambda_platform_packages`
+  - Projects with a `uv.lock` file no longer use `use_precompiled_packages`.
+* Add `dependency_layer`, which builds, attaches and prunes a Lambda layer from `uv.lock`
 * Security: limit the public `lambda:InvokeFunction` grant for function URLs to calls made through the URL
   - Previously any AWS account could invoke the function directly, including with `raw_command` events. `zappa update` replaces the old grant.
   - Requires `boto3` 1.40.50 or later.

@@ -369,6 +369,26 @@ SETTINGS: Tuple[Setting, ...] = (
         default=True,
     ),
     Setting(
+        "dependency_layer",
+        ("boolean", "object"),
+        "Put the runtime dependencies from uv.lock in a Lambda layer that Zappa builds, attaches and prunes.",
+        default=False,
+        extra={
+            "properties": {
+                "exclude": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Packages to leave out, such as those Lambda already provides.",
+                },
+                "name": {
+                    "type": "string",
+                    "description": "Start of the layer name and S3 key. Default is <project_name>-<first part of the stage name>.",
+                },
+            },
+            "additionalProperties": False,
+        },
+    ),
+    Setting(
         "delete_local_zip",
         ("boolean",),
         "Delete the local zip archive after code updates.",
@@ -549,6 +569,18 @@ SETTINGS: Tuple[Setting, ...] = (
         ("string",),
         "Lambda handler path.",
         default="handler.lambda_handler",
+    ),
+    Setting(
+        "include_bytecode",
+        ("boolean",),
+        "Add .pyc files so that cold starts do not compile every module, whatever `exclude` says about them.",
+        default=True,
+    ),
+    Setting(
+        "lambda_platform_packages",
+        ("boolean",),
+        "Install the Linux builds locked in uv.lock, and refuse to package libraries that cannot run on Lambda.",
+        default=True,
     ),
     Setting(
         "layers",
