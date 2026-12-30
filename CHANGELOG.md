@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+* Scope the public `lambda:InvokeFunction` permission for Function URLs with `authorizer: "NONE"` to requests made through the URL
+  - `zappa update` replaces the permission added by earlier versions. Callers that invoke the function through the Lambda API need their own IAM permission.
+  - Requires `boto3` 1.40.50 or later.
 * Package metadata: licence classifier is MIT, matching `LICENSE`; add `project_urls` and `keywords` (part of #1525)
 * Fix `zappa deploy` not attaching the stage's Cognito triggers to the user pool; only `zappa update` did (#1532)
 * Fix `update_cognito` dropping newly configured triggers when the user pool already has a `LambdaConfig` (#1494)

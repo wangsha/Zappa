@@ -65,9 +65,11 @@ attach_policy_filepath = POLICIES_DIRECTORY / "attach_policy.json"
 assert attach_policy_filepath.exists(), f"Missing policy file: {attach_policy_filepath}"
 ATTACH_POLICY = attach_policy_filepath.read_text()
 
+# Public function URLs need both statements. The condition on the second one limits it to
+# requests made through the URL.
 FUNCTION_URL_PUBLIC_PERMISSION_RULES = (
-    ("FunctionURLAllowPublicAccess", "lambda:InvokeFunctionUrl", True),
-    ("FunctionURLAllowPublicAccessInvoke", "lambda:InvokeFunction", False),
+    ("FunctionURLAllowPublicAccess", "lambda:InvokeFunctionUrl", {"FunctionUrlAuthType": "NONE"}),
+    ("FunctionURLAllowPublicAccessInvoke", "lambda:InvokeFunction", {"InvokedViaFunctionUrl": True}),
 )
 
 FUNCTION_URL_PUBLIC_PERMISSION_SIDS = {rule[0] for rule in FUNCTION_URL_PUBLIC_PERMISSION_RULES}
@@ -1885,21 +1887,23 @@ class Zappa:
 
     def update_function_url_policy(self, function_name, function_url_config):
         statements = self.list_function_url_policy(function_name)
-        existing_statement_ids = {statement["Sid"] for statement in statements}
+        existing_statements = {statement["Sid"]: statement for statement in statements}
 
         if function_url_config["authorizer"] == "NONE":
-            for sid, action, requires_auth_type in FUNCTION_URL_PUBLIC_PERMISSION_RULES:
-                if sid in existing_statement_ids:
-                    continue
-                permission_kwargs = {
-                    "FunctionName": function_name,
-                    "StatementId": sid,
-                    "Action": action,
-                    "Principal": "*",
-                }
-                if requires_auth_type:
-                    permission_kwargs["FunctionUrlAuthType"] = function_url_config["authorizer"]
-                self.lambda_client.add_permission(**permission_kwargs)
+            for sid, action, condition in FUNCTION_URL_PUBLIC_PERMISSION_RULES:
+                existing = existing_statements.get(sid)
+                if existing:
+                    # Older versions granted InvokeFunction to everyone without a condition.
+                    if action != "lambda:InvokeFunction" or existing.get("Condition"):
+                        continue
+                    self.lambda_client.remove_permission(FunctionName=function_name, StatementId=sid)
+                self.lambda_client.add_permission(
+                    FunctionName=function_name,
+                    StatementId=sid,
+                    Action=action,
+                    Principal="*",
+                    **condition,
+                )
         elif function_url_config["authorizer"] == "AWS_IAM":
             if statements:
                 self.delete_function_url_policy(function_name)
