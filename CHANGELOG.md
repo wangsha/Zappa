@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+* Security: limit the public `lambda:InvokeFunction` grant for function URLs to calls made through the URL
+  - Previously any AWS account could invoke the function directly, including with `raw_command` events. `zappa update` replaces the old grant.
+  - Requires `boto3` 1.40.50 or later.
 * Add opt-in `asgi_lifespan` startup once per Lambda execution environment and reuse the event loop across warm requests (#1486)
 * Package metadata: licence classifier is MIT, matching `LICENSE`; add `project_urls` and `keywords` (part of #1525)
 * Fix `zappa deploy` not attaching the stage's Cognito triggers to the user pool; only `zappa update` did (#1532)
