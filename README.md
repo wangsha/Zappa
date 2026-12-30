@@ -708,6 +708,8 @@ The layer is named `<name>-Arm64` or `<name>-X86` and uploaded to `<name>/layers
 
 - Every dependency needs a Linux wheel or must be pure Python.
 - `slim_handler` cannot be used with it.
+- The layer counts towards Lambda's size limit, so Zappa leaves out the application's `.pyc` files, or stops, when both do not fit. Layers listed in `layers` are not counted.
+- If the code upload fails, the previous layers are attached again.
 - Older layer versions are deleted after an update, so `zappa rollback` restores the code but not the dependencies it was deployed with.
 
 To further reduce the final package file size, you can:

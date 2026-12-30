@@ -19,6 +19,7 @@ import sys
 import tempfile
 import time
 import zipfile
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
@@ -46,7 +47,7 @@ from .core import (
     SNAPSTART_LAMBDA_ALIAS,
     Zappa,
 )
-from .packaging import DependencyLayer, PackagingError, attach_layers
+from .packaging import DependencyLayer, PackagingError, attached_layers
 from .settings_checks import (
     check_load_settings_rules,
     check_stage,
@@ -164,6 +165,7 @@ class ZappaCLI:
     layers = None
     dependency_layer: Union[bool, Dict[str, Any]] = False
     dependency_layer_arn: Optional[str] = None
+    dependency_layer_size = 0
     use_function_url = False
     architecture = None
 
@@ -1275,8 +1277,6 @@ class ZappaCLI:
 
         if source_zip:
             self.publish_dependency_layer()
-        if self.dependency_layer_arn:
-            attach_layers(self.zappa.lambda_client, self.lambda_name, self.layers)
 
         # Register the Lambda function with that zip as the source
         # You'll also need to define the path to your lambda_handler code.
@@ -1288,22 +1288,31 @@ class ZappaCLI:
             architecture=self.architecture,
             snap_start=self.snap_start,
         )
-        if docker_image_uri:
-            kwargs["docker_image_uri"] = docker_image_uri
-            self.lambda_arn = self.zappa.update_lambda_function(**kwargs)
-        elif source_zip and source_zip.startswith("s3://"):
-            bucket, key_name = parse_s3_url(source_zip)
-            kwargs.update(dict(bucket=bucket, s3_key=key_name))
-            self.lambda_arn = self.zappa.update_lambda_function(**kwargs)
-        elif source_zip and not source_zip.startswith("s3://"):
-            with open(source_zip, mode="rb") as fh:
-                byte_stream = fh.read()
-            kwargs["local_zip"] = byte_stream
-            self.lambda_arn = self.zappa.update_lambda_function(**kwargs)
-        else:
-            if not no_upload:
-                kwargs["s3_key"] = handler_file
-                self.lambda_arn = self.zappa.update_lambda_function(**kwargs)
+        attached = (
+            attached_layers(self.zappa.lambda_client, self.lambda_name, self.layers or [])
+            if self.dependency_layer_arn
+            else nullcontext()
+        )
+        try:
+            with attached:
+                if docker_image_uri:
+                    kwargs["docker_image_uri"] = docker_image_uri
+                    self.lambda_arn = self.zappa.update_lambda_function(**kwargs)
+                elif source_zip and source_zip.startswith("s3://"):
+                    bucket, key_name = parse_s3_url(source_zip)
+                    kwargs.update(dict(bucket=bucket, s3_key=key_name))
+                    self.lambda_arn = self.zappa.update_lambda_function(**kwargs)
+                elif source_zip and not source_zip.startswith("s3://"):
+                    with open(source_zip, mode="rb") as fh:
+                        byte_stream = fh.read()
+                    kwargs["local_zip"] = byte_stream
+                    self.lambda_arn = self.zappa.update_lambda_function(**kwargs)
+                else:
+                    if not no_upload:
+                        kwargs["s3_key"] = handler_file
+                        self.lambda_arn = self.zappa.update_lambda_function(**kwargs)
+        except PackagingError as error:
+            raise ClickException(str(error))
 
         # Remove the uploaded zip from S3, because it is now registered..
         if not source_zip and not no_upload and not docker_image_uri:
@@ -3216,6 +3225,7 @@ class ZappaCLI:
         others = [other for other in configured if other.rsplit(":", 1)[0] != arn.rsplit(":", 1)[0]]
         self.layers = [*others, arn]
         self.dependency_layer_arn = arn
+        self.dependency_layer_size = layer.size
         click.echo("Dependency layer: " + click.style(arn, bold=True))
 
     def create_package(self, output=None, use_zappa_release: Optional[str] = None):
@@ -3280,6 +3290,7 @@ class ZappaCLI:
                 lambda_platform_packages=self.stage_config.get("lambda_platform_packages", True),
                 include_bytecode=self.stage_config.get("include_bytecode", True),
                 include_site_packages=not self.dependency_layer,
+                layer_size=self.dependency_layer_size,
             )
 
             # Warn if this is too large for Lambda.

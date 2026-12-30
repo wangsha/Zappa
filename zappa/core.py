@@ -35,8 +35,12 @@ from setuptools import find_packages
 from tqdm import tqdm
 
 from .packaging import (
+    HANDLER_HEADROOM,
+    MAX_UNZIPPED_SIZE,
+    PackagingError,
     add_bytecode,
     check_binaries,
+    folder_size,
     replace_platform_packages,
     uv_project,
 )
@@ -518,6 +522,7 @@ class Zappa:
         lambda_platform_packages=False,
         include_bytecode=False,
         include_site_packages=True,
+        layer_size=0,
     ) -> str:
         """
         Create a Lambda-ready zip file of the current virtualenvironment and working directory.
@@ -526,6 +531,7 @@ class Zappa:
         `lambda_platform_packages` installs the Linux builds locked in `uv.lock` and refuses other binaries.
         `include_bytecode` adds `.pyc` files, whatever `exclude` says about them.
         `include_site_packages` is False when a layer provides the dependencies.
+        `layer_size` is the unzipped size of that layer, which counts towards the same limit.
         """
         # Validate archive_format
         if archive_format not in ["zip", "tarball"]:
@@ -740,9 +746,19 @@ class Zappa:
         if lambda_platform_packages:
             check_binaries(temp_project_path, str(self.architecture))
 
+        size_limit = MAX_UNZIPPED_SIZE
+        if layer_size:
+            size_limit -= layer_size + HANDLER_HEADROOM
         if include_bytecode:
             # The slim handler extracts the project to a folder in /tmp.
-            add_bytecode(temp_project_path, self.runtime, "/var/task" if archive_format == "zip" else "/tmp")
+            add_bytecode(temp_project_path, self.runtime, "/var/task" if archive_format == "zip" else "/tmp", size_limit)
+        if layer_size:
+            size = folder_size(temp_project_path)
+            if size > size_limit:
+                raise PackagingError(
+                    f"The application ({size / 1e6:.0f} MB) and its dependency layer ({layer_size / 1e6:.0f} MB) "
+                    "take more than the 262 MB that Lambda allows."
+                )
 
         # Then archive it all up..
         if archive_format == "zip":

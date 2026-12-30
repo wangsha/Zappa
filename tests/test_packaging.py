@@ -242,6 +242,16 @@ class PackagingTestCase(unittest.TestCase):
         self.assertIn("app/main.py", names)
         self.assertFalse([name for name in names if name.startswith("dep/")])
 
+    def test_the_layer_counts_towards_the_size_limit(self):
+        room = packaging.MAX_UNZIPPED_SIZE - packaging.HANDLER_HEADROOM
+        with mock.patch("zappa.core.add_bytecode") as add_bytecode:
+            self.package(include_bytecode=True, include_site_packages=False)
+            self.assertEqual(add_bytecode.call_args.args[-1], packaging.MAX_UNZIPPED_SIZE)
+            self.package(include_bytecode=True, include_site_packages=False, layer_size=200_000_000)
+            self.assertEqual(add_bytecode.call_args.args[-1], room - 200_000_000)
+        with self.assertRaisesRegex(packaging.PackagingError, "dependency layer"):
+            self.package(include_site_packages=False, layer_size=room)
+
 
 class DependencyLayerTestCase(unittest.TestCase):
     def layer(self, requirements=b"dep==1", **options):
@@ -271,16 +281,18 @@ class DependencyLayerTestCase(unittest.TestCase):
 
     def test_unchanged_dependencies_reuse_the_version(self):
         layer, s3 = self.layer(), mock.MagicMock()
-        client = self.client((3, layer.digest), (2, "old"))
+        client = self.client((3, f"{layer.digest} 1234"), (2, "old"))
         self.assertEqual(layer.publish(client, s3, "bucket"), "arn:3")
+        self.assertEqual(layer.size, 1234)
         self.assertEqual(s3.mock_calls, [])
         client.publish_layer_version.assert_not_called()
 
     def test_new_dependencies_are_built_once(self):
         layer = self.layer()
         for code, builds in ((None, 0), ("404", 1), ("403", 1)):
-            with self.subTest(code), mock.patch.object(layer, "build") as build:
+            with self.subTest(code), mock.patch.object(layer, "build", return_value=1234) as build:
                 s3 = mock.MagicMock()
+                s3.head_object.return_value = {"Metadata": {"unzipped-size": "1234"}}
                 if code:
                     s3.head_object.side_effect = ClientError({"Error": {"Code": code}}, "HeadObject")
                 client = self.client()
@@ -288,6 +300,7 @@ class DependencyLayerTestCase(unittest.TestCase):
                 self.assertEqual((build.call_count, s3.upload_file.call_count), (builds, builds))
                 published = client.publish_layer_version.call_args.kwargs
                 self.assertEqual(published["LayerName"], "shop-live-Arm64")
+                self.assertEqual(published["Description"], f"{layer.digest} 1234")
                 self.assertEqual(
                     published["Content"]["S3Key"],
                     f"shop-live/layers/{layer.digest}.zip",
@@ -303,9 +316,10 @@ class DependencyLayerTestCase(unittest.TestCase):
             return site
 
         with tempfile.TemporaryDirectory() as folder, mock.patch.object(packaging, "sync_for_lambda", sync):
-            layer.build(Path(folder, "layer.zip"))
+            size = layer.build(Path(folder, "layer.zip"))
             with zipfile.ZipFile(Path(folder, "layer.zip")) as archive:
                 names = archive.namelist()
+                self.assertEqual(size, sum(entry.file_size for entry in archive.infolist()))
         self.assertIn("python/zappa/__init__.py", names)
         self.assertIn(
             f"python/zappa/__pycache__/__init__.{sys.implementation.cache_tag}.pyc",
@@ -322,13 +336,56 @@ class DependencyLayerTestCase(unittest.TestCase):
             [4, 3],
         )
 
-    def test_layers_are_attached_only_when_they_change(self):
+    def function(self, layers, refuse_layers=None):
+        """A function that remembers its layers and code."""
+        state = {"Layers": [{"Arn": arn} for arn in layers], "CodeSha256": "old"}
         client = mock.MagicMock()
-        client.get_function_configuration.return_value = {"Layers": [{"Arn": "a"}]}
-        packaging.attach_layers(client, "shop", ["a"])
+        client.get_function_configuration.side_effect = lambda FunctionName: dict(state)
+
+        def update(FunctionName, Layers):
+            if refuse_layers:
+                raise ClientError({"Error": {"Code": "InvalidParameterValueException", "Message": refuse_layers}}, "Update")
+            state["Layers"] = [{"Arn": arn} for arn in Layers]
+
+        client.update_function_configuration.side_effect = update
+        return client, state
+
+    def test_layers_are_attached_only_when_they_change(self):
+        client, state = self.function(["a"])
+        with packaging.attached_layers(client, "shop", ["a"]):
+            pass
         client.update_function_configuration.assert_not_called()
-        packaging.attach_layers(client, "shop", ["a", "b"])
+        with packaging.attached_layers(client, "shop", ["a", "b"]):
+            self.assertEqual(len(state["Layers"]), 2)
         client.update_function_configuration.assert_called_once_with(FunctionName="shop", Layers=["a", "b"])
+
+    def test_previous_layers_return_only_when_the_old_code_still_runs(self):
+        for code, expected in (("old", "layer:1"), ("new", "layer:2")):
+            with self.subTest(code):
+                client, state = self.function(["layer:1"])
+                with self.assertRaisesRegex(RuntimeError, "stopped"):
+                    with packaging.attached_layers(client, "shop", ["layer:2"]):
+                        state["CodeSha256"] = code
+                        raise RuntimeError("stopped")
+                self.assertEqual(state["Layers"], [{"Arn": expected}])
+
+    def test_a_failed_restore_keeps_the_first_error(self):
+        client, _ = self.function(["layer:1"])
+        with self.assertLogs(packaging.logger, "ERROR") as logs, self.assertRaisesRegex(RuntimeError, "stopped"):
+            with packaging.attached_layers(client, "shop", ["layer:2"]):
+                client.update_function_configuration.side_effect = RuntimeError("denied")
+                raise RuntimeError("stopped")
+        self.assertIn("layer:1", logs.output[0])
+
+    def test_a_layer_that_does_not_fit_leaves_the_function_unchanged(self):
+        client, state = self.function(
+            ["layer:1"], "Function code combined with layers exceeds the maximum allowed size of 262144000 bytes."
+        )
+        uploaded = []
+        with self.assertRaisesRegex(packaging.PackagingError, "include_bytecode"):
+            with packaging.attached_layers(client, "shop", ["layer:2"]):
+                uploaded.append(True)
+        self.assertEqual((uploaded, state["Layers"]), ([], [{"Arn": "layer:1"}]))
 
     def test_cli_keeps_other_layers_and_replaces_its_own(self):
         cli = ZappaCLI()
@@ -337,8 +394,10 @@ class DependencyLayerTestCase(unittest.TestCase):
         cli.layers = ["arn:layer:adapter:23", "arn:layer:shop-live-Arm64:1"]
         with mock.patch.object(cli, "get_dependency_layer") as layer:
             layer.return_value.publish.return_value = "arn:layer:shop-live-Arm64:2"
+            layer.return_value.size = 1234
             cli.publish_dependency_layer()
         self.assertEqual(cli.layers, ["arn:layer:adapter:23", "arn:layer:shop-live-Arm64:2"])
+        self.assertEqual(cli.dependency_layer_size, 1234)
 
     def test_regional_stages_share_a_layer(self):
         for stage, name in (

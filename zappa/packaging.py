@@ -20,8 +20,9 @@ import sys
 import tempfile
 import warnings
 import zipfile
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterable, Optional
+from typing import Iterable, Iterator, Optional
 
 import botocore.exceptions
 
@@ -31,8 +32,10 @@ logger = logging.getLogger(__name__)
 MAX_UNZIPPED_SIZE = 262_144_000
 # Left for the application when a dependency layer is built.
 LAYER_HEADROOM = 10_000_000
+# Left for the handler and settings that are added to the package last.
+HANDLER_HEADROOM = 1_000_000
 # Part of the layer fingerprint. Change it when only the way layers are built changes.
-LAYER_FORMAT = "1"
+LAYER_FORMAT = "2"
 
 ELF_MACHINES = {"x86_64": 62, "arm64": 183}
 WHEEL_ARCHITECTURES = {"x86_64": "x86_64", "arm64": "aarch64"}
@@ -323,6 +326,8 @@ class DependencyLayer:
         self.prefix = name
         self.name = "{}-{}".format(name, {"arm64": "Arm64", "x86_64": "X86"}[architecture])
         self.digest = self.fingerprint()
+        # Unzipped size, known once the layer is published.
+        self.size = 0
 
     def fingerprint(self) -> str:
         requirements = run_uv(
@@ -346,7 +351,8 @@ class DependencyLayer:
         ]
         return hashlib.sha256(json.dumps(inputs).encode() + b"\0" + requirements).hexdigest()
 
-    def build(self, archive: Path) -> None:
+    def build(self, archive: Path) -> int:
+        """Write the layer to `archive` and return its unzipped size."""
         with tempfile.TemporaryDirectory(prefix="zappa-layer") as work:
             arguments = ["--no-default-groups"]
             site = sync_for_lambda(
@@ -379,6 +385,7 @@ class DependencyLayer:
                         entry.create_system = 3
                         entry.external_attr = 0o755 << 16
                         output.writestr(entry, path.read_bytes(), zipfile.ZIP_DEFLATED)
+            return size
 
     def versions(self, client) -> list[dict]:
         pages = client.get_paginator("list_layer_versions").paginate(LayerName=self.name)
@@ -387,12 +394,15 @@ class DependencyLayer:
     def publish(self, client, s3, bucket: str) -> str:
         """Return the layer version for the locked dependencies, building it only when they changed."""
         for version in self.versions(client):
-            if version.get("Description") == self.digest:
+            # Lambda reports only the zipped size, so the description also holds the unzipped one.
+            digest, _, size = version.get("Description", "").partition(" ")
+            if digest == self.digest and size.isdigit():
+                self.size = int(size)
                 logger.info("Reusing dependency layer %s", version["LayerVersionArn"])
                 return version["LayerVersionArn"]
         key = f"{self.prefix}/layers/{self.digest}.zip"
         try:
-            s3.head_object(Bucket=bucket, Key=key)
+            self.size = int(s3.head_object(Bucket=bucket, Key=key)["Metadata"]["unzipped-size"])
         except botocore.exceptions.ClientError as error:
             # S3 answers 403 for a missing object when the caller may not list the bucket.
             if error.response["Error"]["Code"] not in (
@@ -404,11 +414,11 @@ class DependencyLayer:
                 raise
             with tempfile.TemporaryDirectory(prefix="zappa-layer") as work:
                 archive = Path(work) / "layer.zip"
-                self.build(archive)
-                s3.upload_file(str(archive), bucket, key)
+                self.size = self.build(archive)
+                s3.upload_file(str(archive), bucket, key, ExtraArgs={"Metadata": {"unzipped-size": str(self.size)}})
         published = client.publish_layer_version(
             LayerName=self.name,
-            Description=self.digest,
+            Description=f"{self.digest} {self.size}",
             Content={"S3Bucket": bucket, "S3Key": key},
             CompatibleRuntimes=[self.runtime],
             CompatibleArchitectures=[self.architecture],
@@ -426,11 +436,50 @@ class DependencyLayer:
                     logger.warning("Could not delete %s: %s", version["LayerVersionArn"], error)
 
 
-def attach_layers(client, function: str, layers: list[str]) -> None:
-    """Attach layers before code that needs them is uploaded."""
+@contextmanager
+def attached_layers(client, function: str, layers: list[str]) -> Iterator[None]:
+    """
+    Attach layers before the code that needs them is uploaded in the `with` block.
+    If that fails, put the previous layers back so the old code keeps its dependencies.
+    """
     waiter = client.get_waiter("function_updated_v2")
     waiter.wait(FunctionName=function)
-    config = client.get_function_configuration(FunctionName=function)
-    if [layer["Arn"] for layer in config.get("Layers", [])] != layers:
+    before = client.get_function_configuration(FunctionName=function)
+    previous = [layer["Arn"] for layer in before.get("Layers", [])]
+    if previous == layers:
+        yield
+        return
+    try:
+        try:
+            client.update_function_configuration(FunctionName=function, Layers=layers)
+        except botocore.exceptions.ClientError as error:
+            if "exceeds the maximum allowed size" not in str(error):
+                raise
+            raise PackagingError(
+                "The new layer does not fit next to the code that is running now, so nothing was changed. "
+                'Deploy once with "include_bytecode" set to false to make the layer smaller, then turn it on again.'
+            ) from error
+        waiter.wait(FunctionName=function)
+        yield
+    except BaseException:
+        restore_layers(client, function, previous, before["CodeSha256"])
+        raise
+
+
+def restore_layers(client, function: str, layers: list[str], code: str) -> None:
+    """Attach `layers` again, unless the function already runs other code than `code`."""
+    try:
+        waiter = client.get_waiter("function_updated_v2")
+        try:
+            waiter.wait(FunctionName=function)
+        except botocore.exceptions.WaiterError:
+            pass  # The last update failed. Its result is read below.
+        config = client.get_function_configuration(FunctionName=function)
+        if config["CodeSha256"] != code or [layer["Arn"] for layer in config.get("Layers", [])] == layers:
+            return
         client.update_function_configuration(FunctionName=function, Layers=layers)
         waiter.wait(FunctionName=function)
+        logger.warning("The update failed, so the previous layers of %s were attached again.", function)
+    except Exception as error:
+        # Keep the error that stopped the update as the one that is reported.
+        logger.error("Could not attach the previous layers of %s again (%s): %s", function, ", ".join(layers), error)
