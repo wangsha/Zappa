@@ -1232,6 +1232,8 @@ to change Zappa's behavior. Use these at your own risk!
         // but in practice the URL returns 403 AccessDeniedException without the second (see #1393).
         // If you are adding a Function URL manually (e.g. outside Zappa) and seeing 403s with NONE
         // auth, this two-statement shape is the missing piece.
+        // Scope the `lambda:InvokeFunction` statement to URL requests, as Zappa does, with the condition
+        // `"Bool": {"lambda:InvokedViaFunctionUrl": "true"}` (AWS CLI: `--invoked-via-function-url`).
         "apigateway_version": "v1", // optional, API Gateway version to use. Can be "v1" or "v2". Default "v1".
         "apigateway_lambda_qualifier": "live", // optional, Lambda version or alias for API Gateway integrations. Default null: the unqualified function ARN, or Zappa's managed alias when `snap_start` or `provisioned_concurrency` is enabled. Zappa does not create or move an alias named here. See [SnapStart and Provisioned Concurrency](#snapstart-and-provisioned-concurrency).
         "architecture": "x86_64", // optional, Set Lambda Architecture, defaults to x86_64. For Graviton 2 use: arm64

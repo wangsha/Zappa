@@ -4936,6 +4936,7 @@ class TestZappa(unittest.TestCase):
                 StatementId="FunctionURLAllowPublicAccessInvoke",
                 Action="lambda:InvokeFunction",
                 Principal="*",
+                InvokedViaFunctionUrl=True,
             ),
         ]
         boto_mock.client().add_permission.assert_has_calls(expected_permission_calls)
@@ -4987,7 +4988,8 @@ class TestZappa(unittest.TestCase):
             },
             "Policy": '{"Version":"2012-10-17","Id":"default","Statement":['
             '{"Sid":"FunctionURLAllowPublicAccess","Effect":"Allow","Principal":"*","Action":"lambda:InvokeFunctionUrl","Resource":""},'
-            '{"Sid":"FunctionURLAllowPublicAccessInvoke","Effect":"Allow","Principal":"*","Action":"lambda:InvokeFunction","Resource":""}]}',
+            '{"Sid":"FunctionURLAllowPublicAccessInvoke","Effect":"Allow","Principal":"*","Action":"lambda:InvokeFunction","Resource":"",'
+            '"Condition":{"Bool":{"lambda:InvokedViaFunctionUrl":"true"}}}]}',
         }
 
         zappa_core.update_lambda_function_url(function_name="abc", function_url_config=function_url_config)
@@ -5009,6 +5011,34 @@ class TestZappa(unittest.TestCase):
         )
         boto_mock.client().add_permission.assert_not_called()
         boto_mock.client().create_function_url_config.assert_not_called()
+
+    @mock.patch("botocore.client")
+    def test_update_function_url_policy_replaces_unconditional_invoke_grant(self, client):
+        zappa_core = Zappa(
+            boto_session=mock.MagicMock(),
+            profile_name="test",
+            aws_region="test",
+            load_credentials=True,
+        )
+        zappa_core.lambda_client.get_policy.return_value = {
+            "ResponseMetadata": {"HTTPStatusCode": 200},
+            "Policy": '{"Statement":['
+            '{"Sid":"FunctionURLAllowPublicAccess","Principal":"*","Action":"lambda:InvokeFunctionUrl"},'
+            '{"Sid":"FunctionURLAllowPublicAccessInvoke","Principal":"*","Action":"lambda:InvokeFunction"}]}',
+        }
+
+        zappa_core.update_function_url_policy("abc", {"authorizer": "NONE"})
+
+        zappa_core.lambda_client.remove_permission.assert_called_once_with(
+            FunctionName="abc", StatementId="FunctionURLAllowPublicAccessInvoke"
+        )
+        zappa_core.lambda_client.add_permission.assert_called_once_with(
+            FunctionName="abc",
+            StatementId="FunctionURLAllowPublicAccessInvoke",
+            Action="lambda:InvokeFunction",
+            Principal="*",
+            InvokedViaFunctionUrl=True,
+        )
 
     @mock.patch("botocore.client")
     def test_update_lambda_function_url_iam_authorizer(self, client):
