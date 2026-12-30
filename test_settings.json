@@ -1,5 +1,6 @@
 {
     "ttt888": {
+       "lambda_platform_packages": false,
        "touch": false,
        "s3_bucket": "lmbda",
        "app_function": "tests.test_app.hello_world",
