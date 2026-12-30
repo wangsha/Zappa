@@ -1,8 +1,10 @@
 import io
 import os
 import shutil
+import subprocess
 import sys
 import tarfile
+import tempfile
 import unittest
 import uuid
 from types import SimpleNamespace
@@ -15,6 +17,54 @@ from zappa.handler import LambdaHandler
 from zappa.utilities import merge_headers
 
 from .utils import is_base64
+
+
+class TestLoadAppOnImport(unittest.TestCase):
+    """Import the handler in a new process, as Lambda does."""
+
+    def loaded_on_import(self, **variables: str) -> bool:
+        names = ("AWS_LAMBDA_INITIALIZATION_TYPE", "INSTANTIATE_LAMBDA_HANDLER_ON_IMPORT")
+        env = {key: value for key, value in os.environ.items() if key not in names}
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with tempfile.TemporaryDirectory() as folder:
+            with open(os.path.join(folder, "zappa_settings.py"), "w") as settings:
+                settings.write(
+                    "LOG_LEVEL = None\nPROJECT_NAME = 'p'\nAPI_STAGE = 's'\nENVIRONMENT_VARIABLES = {}\n"
+                    "DJANGO_SETTINGS = None\nAPP_MODULE = 'startup_app'\nAPP_FUNCTION = 'app'\n"
+                    "BINARY_SUPPORT = False\nCONTEXT_HEADER_MAPPINGS = {}\n"
+                )
+            with open(os.path.join(folder, "startup_app.py"), "w") as app:
+                app.write("def app(environ, start_response):\n    return []\n")
+            code = "import sys, zappa.handler as h; print('startup_app' in sys.modules, h.global_handler is not None)"
+            env.update(variables, PYTHONPATH=os.pathsep.join([folder, root]))
+            result = subprocess.run([sys.executable, "-c", code], env=env, cwd=folder, capture_output=True, text=True)
+        self.assertEqual(0, result.returncode, result.stderr)
+        app_loaded, handler_created = result.stdout.split()[-2:]
+        self.assertEqual(app_loaded, handler_created)
+        return app_loaded == "True"
+
+    def test_on_by_default_on_lambda(self):
+        self.assertTrue(self.loaded_on_import(AWS_LAMBDA_INITIALIZATION_TYPE="on-demand"))
+        self.assertTrue(self.loaded_on_import(AWS_LAMBDA_INITIALIZATION_TYPE="provisioned-concurrency"))
+
+    def test_off_outside_lambda(self):
+        self.assertFalse(self.loaded_on_import())
+
+    def test_off_by_default_with_snapstart(self):
+        self.assertFalse(self.loaded_on_import(AWS_LAMBDA_INITIALIZATION_TYPE="snap-start"))
+
+    def test_variable_decides_when_set(self):
+        for value in ("false", "False", "0", "no", "off"):
+            with self.subTest(value=value):
+                self.assertFalse(
+                    self.loaded_on_import(
+                        AWS_LAMBDA_INITIALIZATION_TYPE="on-demand", INSTANTIATE_LAMBDA_HANDLER_ON_IMPORT=value
+                    )
+                )
+        self.assertTrue(self.loaded_on_import(INSTANTIATE_LAMBDA_HANDLER_ON_IMPORT="True"))
+        self.assertTrue(
+            self.loaded_on_import(AWS_LAMBDA_INITIALIZATION_TYPE="snap-start", INSTANTIATE_LAMBDA_HANDLER_ON_IMPORT="true")
+        )
 
 
 def no_args() -> None:

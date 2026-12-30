@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+* Load the app while Lambda starts instead of during the first request, so cold starts are shorter. Turn off with `INSTANTIATE_LAMBDA_HANDLER_ON_IMPORT=false` in `aws_environment_variables`
+  - Turn it off for apps that take more than 10 seconds to load: Lambda stops them and loads them again during the first request.
+  - Errors while loading the app are now reported by Lambda as startup errors.
+  - Stays off by default with `snap_start`.
+  - `false`, `0`, `no` and `off` now turn it off; before, any value turned it on.
 * Add `.pyc` files to packages by default, so cold starts do not compile every module. Turn off with `include_bytecode`
   - They are added even when `exclude` lists `*.pyc`, and left out when they would take the package over Lambda's size limit.
 * Install the Linux builds locked in `uv.lock` when the virtual environment holds packages for another platform, and refuse libraries that cannot run on Lambda. Turn off with `lambda_platform_packages`

@@ -111,7 +111,7 @@
     - [How It Works](#how-it-works)
   - [Endpoint Configuration](#endpoint-configuration)
     - [Example Private API Gateway configuration](#example-private-api-gateway-configuration)
-  - [Cold Starts (Experimental)](#cold-starts-experimental)
+  - [Cold Starts](#cold-starts)
   - [SnapStart and Provisioned Concurrency](#snapstart-and-provisioned-concurrency)
   - [Lambda Test Console Usage](#lambda-test-console-usage)
     - [`raw_command`](#raw_command)
@@ -2291,9 +2291,19 @@ apigateway_resource_policy.json:
 }
 ```
 
-### Cold Starts (Experimental)
+### Cold Starts
 
-Lambda may provide additional resources than provisioned during cold start initialization. Set `INSTANTIATE_LAMBDA_HANDLER_ON_IMPORT=True` to instantiate the lambda handler on import. This is an experimental feature - if startup time is critical, look into using [SnapStart or Provisioned Concurrency](#snapstart-and-provisioned-concurrency).
+Zappa loads your app while Lambda starts the function, before the first request. Lambda gives a function extra CPU during this time, so cold starts are shorter, most of all with a small `memory_size`.
+
+Lambda allows 10 seconds for this. An app that takes longer is stopped and loaded again during the first request, which makes that request slower. To load such an app during the first request instead, turn this off:
+
+```javascript
+"aws_environment_variables": {"INSTANTIATE_LAMBDA_HANDLER_ON_IMPORT": "false"}
+```
+
+`false`, `0`, `no` and `off` turn it off, and any other value turns it on. Set it in `aws_environment_variables`: `environment_variables` are read too late. Stages that use `extends` do not merge `aws_environment_variables`, so repeat it in each stage that has its own.
+
+It is off by default with `snap_start`, because connections and random values that your app creates while loading would be saved in the snapshot and shared by every copy. Set the variable to `true` if your app is safe to load that way. See [SnapStart and Provisioned Concurrency](#snapstart-and-provisioned-concurrency).
 
 ### SnapStart and Provisioned Concurrency
 
