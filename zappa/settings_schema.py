@@ -731,10 +731,25 @@ SETTINGS: Tuple[Setting, ...] = (
         extra={"additionalProperties": {"type": "string"}},
     ),
     Setting(
+        "timeout_alarm_actions",
+        ("array", "null"),
+        "ARNs, such as SNS topics, that a CloudWatch alarm notifies when a run reaches timeout_seconds. "
+        "An empty list removes the alarm.",
+        default=None,
+        extra=STRING_ARRAY,
+    ),
+    Setting(
         "timeout_seconds",
         ("integer",),
         "Lambda timeout in seconds (max 900).",
         default=30,
+    ),
+    Setting(
+        "timeout_traceback_seconds",
+        ("number", "null"),
+        "Log where every thread is when a run has this many seconds left before timeout_seconds.",
+        default=None,
+        extra={"exclusiveMinimum": 0},
     ),
     Setting(
         "touch",

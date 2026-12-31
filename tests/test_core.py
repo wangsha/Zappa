@@ -4386,6 +4386,66 @@ class TestZappa(unittest.TestCase):
         self.assertFalse(zappa_cli.stage_config.get("slim_handler"))
         zappa_cli._check_docker_settings_conflicts()
 
+    def _timeout_alarm_cli(self, actions):
+        zappa_cli = ZappaCLI()
+        zappa_cli.api_stage = "ttt888"
+        zappa_cli.load_settings("test_settings.json")
+        zappa_cli.timeout_alarm_actions = actions
+        zappa_cli.zappa.cloudwatch = mock.MagicMock()
+        return zappa_cli, zappa_cli.zappa.cloudwatch
+
+    def test_timeout_alarm_is_created_with_valid_parameters(self):
+        topic = "arn:aws:sns:us-east-1:123456789012:alerts"
+        zappa_cli, cloudwatch = self._timeout_alarm_cli([topic])
+        zappa_cli.timeout_seconds = 900
+
+        zappa_cli.update_timeout_alarm()
+
+        alarm = cloudwatch.put_metric_alarm.call_args.kwargs
+        self.assertEqual(alarm["AlarmName"], zappa_cli.lambda_name + "-timeouts")
+        self.assertEqual(alarm["Dimensions"], [{"Name": "FunctionName", "Value": zappa_cli.lambda_name}])
+        self.assertEqual(alarm["Threshold"], 891000)
+        self.assertEqual(alarm["AlarmActions"], [topic])
+        # botocore checks the parameters against the real API.
+        client = boto3.client("cloudwatch", region_name="us-east-1", aws_access_key_id="x", aws_secret_access_key="x")
+        with botocore.stub.Stubber(client) as stubber:
+            stubber.add_response("put_metric_alarm", {})
+            client.put_metric_alarm(**alarm)
+
+    def test_timeout_alarm_is_removed_only_when_asked(self):
+        zappa_cli, cloudwatch = self._timeout_alarm_cli(None)
+        zappa_cli.update_timeout_alarm()
+        self.assertEqual(cloudwatch.mock_calls, [])
+
+        zappa_cli, cloudwatch = self._timeout_alarm_cli([])
+        zappa_cli.update_timeout_alarm()
+        cloudwatch.delete_alarms.assert_called_once_with(AlarmNames=[zappa_cli.lambda_name + "-timeouts"])
+        cloudwatch.put_metric_alarm.assert_not_called()
+
+    def test_timeout_alarm_failure_is_reported(self):
+        zappa_cli, cloudwatch = self._timeout_alarm_cli(["arn:aws:sns:us-east-1:123456789012:alerts"])
+        cloudwatch.put_metric_alarm.side_effect = botocore.exceptions.ClientError(
+            {"Error": {"Code": "AccessDenied", "Message": "not allowed"}}, "PutMetricAlarm"
+        )
+        with self.assertRaises(ClickException) as raised:
+            zappa_cli.update_timeout_alarm()
+        self.assertIn("The function is live", raised.exception.message)
+        self.assertIn("not allowed", raised.exception.message)
+
+    def test_undeploy_removes_timeout_alarm(self):
+        for actions, removed in ((None, False), (["arn:aws:sns:us-east-1:123456789012:alerts"], True)):
+            zappa_cli, _ = self._timeout_alarm_cli(actions)
+            zappa_cli.zappa = mock.MagicMock()
+            zappa_cli.use_alb = zappa_cli.use_apigateway = False
+            zappa_cli.undeploy(no_confirm=True)
+            self.assertEqual(zappa_cli.zappa.delete_timeout_alarm.called, removed)
+
+    def test_timeout_traceback_seconds_reaches_the_function(self):
+        zappa_cli, _ = self._timeout_alarm_cli(None)
+        self.assertIn("TIMEOUT_TRACEBACK_SECONDS=None\n", zappa_cli.get_zappa_settings_string())
+        zappa_cli.timeout_traceback_seconds = 2.5
+        self.assertIn("TIMEOUT_TRACEBACK_SECONDS=2.5\n", zappa_cli.get_zappa_settings_string())
+
     def test_undeploy_removes_slim_handler_archive(self):
         # Issue #1341: undeploy must clean up the S3 project archive so a
         # later redeploy does not load stale code.

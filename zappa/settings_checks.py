@@ -264,7 +264,49 @@ def _check_websocket_handler_module(stage: str, config: dict) -> List[SettingsPr
 
 StageCheck = Callable[[str, dict], List[SettingsProblem]]
 
+
 # Ordered as load_settings applied them, so its first error is unchanged.
+def _check_timeout_alarm_actions(stage: str, config: dict) -> List[SettingsProblem]:
+    actions = config.get("timeout_alarm_actions")
+    if actions is None:
+        return []
+    if not isinstance(actions, list) or not all(isinstance(action, str) and action.startswith("arn:") for action in actions):
+        return [
+            _error(
+                stage,
+                "timeout_alarm_actions",
+                "The 'timeout_alarm_actions' setting must be a list of ARNs, or null.",
+            )
+        ]
+    region = config.get("aws_region")
+    return [
+        _error(
+            stage,
+            "timeout_alarm_actions",
+            f"'{topic}' is not in {region}. An alarm can only notify an SNS topic in its own region.",
+            "Set timeout_alarm_actions for this stage; stages that use 'extends' inherit it.",
+        )
+        for topic in actions
+        if region and topic.split(":")[2:3] == ["sns"] and topic.split(":")[3:4] != [region]
+    ]
+
+
+def _check_timeout_traceback_seconds(stage: str, config: dict) -> List[SettingsProblem]:
+    seconds = config.get("timeout_traceback_seconds")
+    if seconds is None:
+        return []
+    timeout = config.get("timeout_seconds", 30)
+    if _is_number(seconds) and seconds > 0 and (not _is_number(timeout) or seconds < timeout):
+        return []
+    return [
+        _error(
+            stage,
+            "timeout_traceback_seconds",
+            "The 'timeout_traceback_seconds' setting must be more than 0 and less than 'timeout_seconds', or null.",
+        )
+    ]
+
+
 LOAD_SETTINGS_CHECKS: Tuple[StageCheck, ...] = (
     _check_efs_config,
     _check_ephemeral_storage,
@@ -274,6 +316,8 @@ LOAD_SETTINGS_CHECKS: Tuple[StageCheck, ...] = (
     _check_managed_alias,
     _check_additional_text_mimetypes,
     _check_websocket_handler_module,
+    _check_timeout_alarm_actions,
+    _check_timeout_traceback_seconds,
 )
 
 

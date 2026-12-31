@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Add `timeout_alarm_actions`, which creates a CloudWatch alarm that notifies, for example, an SNS topic when a run reaches `timeout_seconds`
+* Add `timeout_traceback_seconds`, which logs where every thread is shortly before Lambda stops a run
 * Load the app while Lambda starts instead of during the first request, so cold starts are shorter. Turn off with `INSTANTIATE_LAMBDA_HANDLER_ON_IMPORT=false` in `aws_environment_variables`
   - Turn it off for apps that take more than 10 seconds to load: Lambda stops them and loads them again during the first request.
   - Errors while loading the app are now reported by Lambda as startup errors.

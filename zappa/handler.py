@@ -1,6 +1,8 @@
 import asyncio
 import base64
 import collections
+import contextlib
+import faulthandler
 import functools
 import importlib
 import inspect
@@ -14,7 +16,7 @@ import time
 import traceback
 from http import HTTPStatus
 from types import ModuleType
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from werkzeug.wrappers import Response
 
@@ -91,6 +93,29 @@ def accepts_asgi_arguments(signature: inspect.Signature) -> bool:
     if any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in parameters):
         return required_positional_count <= ASGI_APP_ARGUMENT_COUNT
     return required_positional_count == ASGI_APP_ARGUMENT_COUNT
+
+
+STDERR_FD = 2
+
+
+@contextlib.contextmanager
+def log_traceback_before_timeout(context: Any, seconds_left: Optional[float]) -> Iterator[None]:
+    """
+    Log where every thread is when the run has `seconds_left` before Lambda stops it.
+
+    faulthandler waits in a thread that needs neither the GIL nor new Python objects, so it can report
+    a run that is too stuck or too short of memory to log anything itself.
+    """
+    wait = context.get_remaining_time_in_millis() / 1000 - seconds_left if context and seconds_left else 0
+    if wait <= 0:
+        yield
+        return
+    faulthandler.dump_traceback_later(wait, file=STDERR_FD)
+    try:
+        yield
+    finally:
+        # Lambda freezes the environment between runs, so a leftover timer would fire during a later one.
+        faulthandler.cancel_dump_traceback_later()
 
 
 # Lightweight response object for common_log (avoids class-per-request overhead)
@@ -387,7 +412,8 @@ class LambdaHandler:
         handler = global_handler or cls()
         exception_handler = handler.settings.EXCEPTION_HANDLER
         try:
-            return handler.handler(event, context)
+            with log_traceback_before_timeout(context, getattr(handler.settings, "TIMEOUT_TRACEBACK_SECONDS", None)):
+                return handler.handler(event, context)
         except Exception as ex:
             exception_processed = cls._process_exception(
                 exception_handler=exception_handler,

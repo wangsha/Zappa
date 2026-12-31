@@ -334,6 +334,14 @@ def test_extends_circular(capsys, project):
         ({"websocket_handler_module": 1}, "websocket_handler_module", "must be a string"),
         ({"websocket_handler_module": "ws.py"}, "websocket_handler_module", "ending in '.py'"),
         ({"websocket_handler_module": "my-ws"}, "websocket_handler_module", "Expected a dotted module path"),
+        ({"timeout_alarm_actions": "arn:aws:sns:us-east-1:1:a"}, "timeout_alarm_actions", "must be a list of ARNs"),
+        (
+            {"timeout_alarm_actions": ["arn:aws:sns:us-east-1:1:a"], "aws_region": "eu-west-1"},
+            "timeout_alarm_actions",
+            "in its own region",
+        ),
+        ({"timeout_traceback_seconds": 30}, "timeout_traceback_seconds", "less than 'timeout_seconds'"),
+        ({"timeout_traceback_seconds": 0}, "timeout_traceback_seconds", "more than 0"),
     ],
 )
 def test_load_settings_rule(config, key, message_part):

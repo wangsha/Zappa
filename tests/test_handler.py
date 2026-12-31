@@ -102,6 +102,37 @@ def handle_bot_intent(event: Any, context: Any) -> str:
 mocked_exception_handler = Mock()
 
 
+TIMEOUT_TRACEBACK_SCRIPT = """
+import time
+from unittest.mock import Mock
+from zappa.handler import log_traceback_before_timeout
+
+def run(remaining_ms, seconds_left, work):
+    with log_traceback_before_timeout(Mock(get_remaining_time_in_millis=lambda: remaining_ms), seconds_left):
+        work()
+
+def finishes_in_time():
+    pass
+
+def stuck_without_releasing_the_gil():
+    sum(range(60_000_000))
+
+run(1100, 1, finishes_in_time)
+time.sleep(0.3)
+run(1100, None, stuck_without_releasing_the_gil)
+run(1100, 1, stuck_without_releasing_the_gil)
+"""
+
+
+class TestTimeoutTraceback(unittest.TestCase):
+    def test_only_a_run_near_its_timeout_is_logged(self):
+        result = subprocess.run([sys.executable, "-c", TIMEOUT_TRACEBACK_SCRIPT], capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr.count("Timeout ("), 1, result.stderr)
+        self.assertIn("in stuck_without_releasing_the_gil", result.stderr)
+        self.assertNotIn("in finishes_in_time", result.stderr)
+
+
 class TestZappa(unittest.TestCase):
     def setUp(self):
         mocked_exception_handler.reset_mock()
