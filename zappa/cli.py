@@ -47,7 +47,7 @@ from .core import (
     SNAPSTART_LAMBDA_ALIAS,
     Zappa,
 )
-from .packaging import DependencyLayer, PackagingError, attached_layers
+from .packaging import DependencyLayer, PackagingError, attached_layers, lambda_packages
 from .settings_checks import (
     check_load_settings_rules,
     check_stage,
@@ -3224,6 +3224,18 @@ class ZappaCLI:
                     "Please configure your zappa_settings file, use 'zappa init', or set ZAPPA_ environment variables."
                 )
 
+    def get_provided_packages(self) -> Dict[str, List[str]]:
+        """Packages to leave out because Lambda has them, with globs. Empty unless `exclude_lambda_packages` is on."""
+        if not self.stage_config.get("exclude_lambda_packages", False):
+            return {}
+        return lambda_packages(self.runtime, str(self.architecture))
+
+    def get_exclude_glob(self) -> List[str]:
+        """`exclude_glob`, plus the packages Lambda provides."""
+        # Matched from the top of the package, so a project folder such as `app/boto3` stays.
+        provided = [glob for globs in self.get_provided_packages().values() for glob in globs]
+        return [*self.stage_config.get("exclude_glob", []), *provided]
+
     def get_dependency_layer(self) -> DependencyLayer:
         """The layer built from this project's uv.lock. Stages such as `live` and `live-eu` share one."""
         options = self.dependency_layer if isinstance(self.dependency_layer, dict) else {}
@@ -3234,7 +3246,7 @@ class ZappaCLI:
                 project=Path.cwd(),
                 runtime=self.runtime,
                 architecture=str(self.architecture),
-                exclude=options.get("exclude", []),
+                exclude=[*options.get("exclude", []), *self.get_provided_packages()],
                 bytecode=self.stage_config.get("include_bytecode", True),
             )
         except PackagingError as error:
@@ -3282,7 +3294,7 @@ class ZappaCLI:
                 prefix=self.lambda_name,
                 use_precompiled_packages=self.stage_config.get("use_precompiled_packages", True),
                 exclude=self.stage_config.get("exclude", []),
-                exclude_glob=self.stage_config.get("exclude_glob", []),
+                exclude_glob=self.get_exclude_glob(),
                 disable_progress=self.disable_progress,
                 archive_format="tarball",
                 lambda_platform_packages=self.stage_config.get("lambda_platform_packages", True),
@@ -3299,7 +3311,7 @@ class ZappaCLI:
                 handler_file=handler_file,
                 slim_handler=True,
                 exclude=exclude,
-                exclude_glob=self.stage_config.get("exclude_glob", []),
+                exclude_glob=self.get_exclude_glob(),
                 output=output,
                 disable_progress=self.disable_progress,
             )
@@ -3312,7 +3324,7 @@ class ZappaCLI:
                 handler_file=handler_file,
                 use_precompiled_packages=self.stage_config.get("use_precompiled_packages", True),
                 exclude=exclude,
-                exclude_glob=self.stage_config.get("exclude_glob", []),
+                exclude_glob=self.get_exclude_glob(),
                 output=output,
                 disable_progress=self.disable_progress,
                 lambda_platform_packages=self.stage_config.get("lambda_platform_packages", True),

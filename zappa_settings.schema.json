@@ -549,6 +549,11 @@
             "type": "string"
           }
         },
+        "exclude_lambda_packages": {
+          "type": "boolean",
+          "description": "Leave out the packages the Lambda runtime provides, such as boto3. The list comes from AWS's public image of the runtime.",
+          "default": false
+        },
         "extends": {
           "type": "string",
           "description": "Name of another stage whose settings this stage extends."

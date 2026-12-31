@@ -716,7 +716,8 @@ The layer is named `<name>-Arm64` or `<name>-X86` and uploaded to `<name>/layers
 To further reduce the final package file size, you can:
 
 - Set `slim_handler` to `True` to upload a small handler to Lambda and the rest of the package to S3. For more details, see the [merged pull request](https://github.com/Miserlou/Zappa/pull/548) and the [discussion in the original issue](https://github.com/Miserlou/Zappa/issues/510). See also: [Large Projects](#large-projects).
-- Use the `exclude` or `exclude_glob` setting and provide a list of patterns to exclude from the archive. By default, Zappa will exclude Boto, because [it's already available in the Lambda execution environment](http://docs.aws.amazon.com/lambda/latest/dg/current-supported-versions.html).
+- Set `exclude_lambda_packages` to `true` to leave out packages that Lambda provides, such as `boto3` and `botocore`, from the package and from the [dependency layer](#dependency-layer). Zappa reads the list for your Python version and architecture from [AWS's public image of the runtime](https://gallery.ecr.aws/lambda/python), so packaging needs access to `public.ecr.aws`, and remembers it in `~/.cache/zappa` until AWS updates the image. `urllib3`, `jmespath`, `python-dateutil` and `six` stay in, because other libraries need their own versions. Your app then uses [the versions Lambda provides](https://docs.aws.amazon.com/lambda/latest/dg/lambda-python.html), which can be older than yours and which AWS updates. Leave it off if you need a recent AWS feature.
+- Use the `exclude` or `exclude_glob` setting and provide a list of patterns to exclude from the archive.
 
 ### Template
 
@@ -1333,7 +1334,8 @@ to change Zappa's behavior. Use these at your own risk!
         "endpoint_configuration": ["EDGE", "REGIONAL", "PRIVATE"],  // Specify APIGateway endpoint None (default) or list `EDGE`, `REGION`, `PRIVATE`
         "exception_handler": "your_module.report_exception", // function that will be invoked in case Zappa sees an unhandled exception raised from your code
         "exclude": ["file.gz", "tests"], // A list of filename patterns to exclude from the archive (see `fnmatch` module for patterns).
-        "exclude_glob": ["*.gz", "*.rar", "tests/**/*"], // A list of glob patterns to exclude from the archive. To exclude boto3 and botocore (available in an older version on Lambda), add "boto3*" and "botocore*".
+        "exclude_glob": ["*.gz", "*.rar", "tests/**/*"], // A list of glob patterns to exclude from the archive.
+        "exclude_lambda_packages": false, // Leave out packages Lambda provides, such as boto3, and use its versions. They can be older than yours. Default false.
         "extends": "stage_name", // Duplicate and extend another stage's settings. For example, `dev-asia` could extend from `dev-common` with a different `s3_bucket` value.
         "extra_permissions": [{ // Attach any extra permissions to this policy. Default None
             "Effect": "Allow",

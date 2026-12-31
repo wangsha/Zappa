@@ -1,6 +1,8 @@
+import io
 import os
 import struct
 import sys
+import tarfile
 import tempfile
 import unittest
 import warnings
@@ -417,3 +419,143 @@ class DependencyLayerTestCase(unittest.TestCase):
             with mock.patch("zappa.cli.DependencyLayer") as layer:
                 cli.get_dependency_layer()
             self.assertEqual(layer.call_args.kwargs["name"], name)
+
+
+class LambdaPackagesTestCase(unittest.TestCase):
+    """The list of packages comes from AWS's public image of the runtime."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.requested = []
+        self.files = {
+            "var/runtime/boto3-1.0.dist-info/RECORD": "boto3/__init__.py,,\nboto3-1.0.dist-info/RECORD,,\n../bin/x,,\n",
+            "var/lang/lib/python3.13/site-packages/simplejson-3.0.dist-info/RECORD": "simplejson/__init__.py,,\n",
+            "var/runtime/six-1.0.dist-info/RECORD": "six.py,,\n",
+            "usr/lib/python3/site-packages/system-1.0.dist-info/RECORD": "system.py,,\n",
+        }
+        self.digest = "sha256:arm"
+        for patch in (
+            mock.patch.object(packaging.requests.Session, "get", side_effect=self.get),
+            mock.patch.object(packaging.Path, "home", return_value=Path(folder.name)),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+        packaging.lambda_packages.cache_clear()
+        self.addCleanup(packaging.lambda_packages.cache_clear)
+
+    def get(self, url, **kwargs):
+        self.requested.append(url.rsplit("/", 1)[-1])
+        response = mock.MagicMock()
+        response.__enter__.return_value = response
+        response.json.return_value = {
+            "token": "t",
+            "manifests": [
+                {"digest": "sha256:x86", "platform": {"architecture": "amd64"}},
+                {"digest": self.digest, "platform": {"architecture": "arm64"}},
+            ],
+            "layers": [{"digest": "sha256:layer"}],
+        }
+        response.raw = io.BytesIO()
+        with tarfile.open(fileobj=response.raw, mode="w:gz") as layer:
+            for name, text in self.files.items():
+                member = tarfile.TarInfo(name)
+                member.size = len(text)
+                layer.addfile(member, io.BytesIO(text.encode()))
+        response.raw.seek(0)
+        return response
+
+    def test_reads_the_runtime_and_keeps_shared_libraries(self):
+        found = packaging.lambda_packages("python3.13", "arm64")
+        expected = {"boto3": ["boto3", "boto3-*.dist-info"], "simplejson": ["simplejson", "simplejson-*.dist-info"]}
+        self.assertEqual(found, expected)
+        self.assertIn("3.13", self.requested)
+        self.assertIn("sha256:arm", self.requested)
+
+    def test_downloads_again_only_for_a_new_image(self):
+        for digest, downloads in (("sha256:arm", 1), ("sha256:arm", 1), ("sha256:new", 2)):
+            self.digest = digest
+            packaging.lambda_packages.cache_clear()
+            self.assertIn("boto3", packaging.lambda_packages("python3.13", "arm64"))
+            self.assertEqual(self.requested.count("sha256:layer"), downloads)
+
+    def test_stops_when_the_list_cannot_be_read(self):
+        self.files = {}
+        with self.assertRaisesRegex(packaging.PackagingError, "exclude_lambda_packages"):
+            packaging.lambda_packages("python3.13", "arm64")
+        with mock.patch.object(packaging.requests.Session, "get", side_effect=packaging.requests.ConnectionError("offline")):
+            with self.assertRaisesRegex(packaging.PackagingError, "offline"):
+                packaging.lambda_packages("python3.13", "arm64")
+
+
+class ExcludeLambdaPackagesTestCase(unittest.TestCase):
+    """`exclude_lambda_packages` leaves out what the Lambda runtime already has."""
+
+    PACKAGES = {name: [name, f"{name}-*.dist-info"] for name in ("boto3", "botocore", "s3transfer")}
+    GLOBS = [glob for globs in PACKAGES.values() for glob in globs]
+
+    def setUp(self):
+        patch = mock.patch("zappa.cli.lambda_packages", return_value=self.PACKAGES)
+        self.lambda_packages = patch.start()
+        self.addCleanup(patch.stop)
+
+    def cli(self, **settings):
+        cli = ZappaCLI()
+        cli.api_stage = "live"
+        cli.runtime, cli.architecture = RUNTIME, "arm64"
+        cli.zappa_settings = {"live": settings}
+        return cli
+
+    def test_off_by_default(self):
+        cli = self.cli(exclude_glob=["*.gz"])
+        self.assertEqual(cli.get_exclude_glob(), ["*.gz"])
+        self.assertEqual(cli.get_provided_packages(), {})
+        self.lambda_packages.assert_not_called()
+
+    def test_adds_to_exclude_glob_without_changing_the_setting(self):
+        cli = self.cli(exclude_lambda_packages=True, exclude_glob=["*.gz"])
+        for _ in range(2):
+            self.assertEqual(cli.get_exclude_glob(), ["*.gz", *self.GLOBS])
+        self.assertEqual(cli.stage_config["exclude_glob"], ["*.gz"])
+
+    def test_inherited_from_another_stage(self):
+        cli = self.cli(exclude_lambda_packages=True)
+        cli.zappa_settings["live-eu"] = {"extends": "live"}
+        cli.api_stage = "live-eu"
+        self.assertEqual(cli.get_exclude_glob(), self.GLOBS)
+
+    def test_left_out_of_the_dependency_layer(self):
+        for enabled, expected in ((True, ["numpy", "boto3", "botocore", "s3transfer"]), (False, ["numpy"])):
+            with self.subTest(enabled=enabled):
+                cli = self.cli(exclude_lambda_packages=enabled)
+                cli.project_name = "shop"
+                cli.dependency_layer = {"exclude": ["numpy"]}
+                with mock.patch("zappa.cli.DependencyLayer") as layer:
+                    cli.get_dependency_layer()
+                self.assertEqual(layer.call_args.kwargs["exclude"], expected)
+
+    def test_package_keeps_everything_else(self):
+        """Similar names and a project folder called boto3 must stay."""
+        kept = {"boto3_stubs/__init__.py", "boto3_stubs-1.0.dist-info/METADATA", "jmespath/__init__.py"}
+        dropped = {"boto3/__init__.py", "boto3-1.0.dist-info/METADATA", "botocore/data/s3.json", "s3transfer/__init__.py"}
+        with tempfile.TemporaryDirectory() as folder:
+            project, venv = Path(folder, "project"), Path(folder, "venv")
+            site_packages = venv / "lib" / RUNTIME / "site-packages"
+            for path in [project / "app" / "boto3" / "__init__.py", *(site_packages / name for name in kept | dropped)]:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("")
+            previous = os.getcwd()
+            os.chdir(project)
+            try:
+                archive = Zappa(runtime=RUNTIME).create_lambda_zip(
+                    venv=venv,
+                    use_precompiled_packages=False,
+                    exclude_glob=self.cli(exclude_lambda_packages=True).get_exclude_glob(),
+                    disable_progress=True,
+                )
+                with zipfile.ZipFile(archive) as package:
+                    names = set(package.namelist())
+            finally:
+                os.chdir(previous)
+        self.assertLessEqual(kept | {"app/boto3/__init__.py"}, names)
+        self.assertEqual(dropped & names, set())

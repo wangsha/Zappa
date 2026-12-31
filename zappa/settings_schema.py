@@ -485,6 +485,12 @@ SETTINGS: Tuple[Setting, ...] = (
         extra=STRING_ARRAY,
     ),
     Setting(
+        "exclude_lambda_packages",
+        ("boolean",),
+        "Leave out the packages the Lambda runtime provides, such as boto3. The list comes from AWS's public image of the runtime.",
+        default=False,
+    ),
+    Setting(
         "extends",
         ("string",),
         "Name of another stage whose settings this stage extends.",
