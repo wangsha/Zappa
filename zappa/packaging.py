@@ -5,6 +5,7 @@ Build Lambda packages that match the function rather than the machine running Za
 - Refuse binaries that the function cannot load.
 - Add bytecode, which Lambda cannot save and would otherwise compile on every cold start.
 - Build and publish a dependency layer from `uv.lock`.
+- Find out which packages the Lambda runtime already has.
 """
 
 import csv
@@ -17,14 +18,20 @@ import shutil
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import warnings
 import zipfile
+import zlib
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from functools import lru_cache
 from pathlib import Path
 from typing import Iterable, Iterator, Optional
 
 import botocore.exceptions
+import requests
+import urllib3
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +53,26 @@ MACH_O_MAGIC = {
     b"\xfe\xed\xfa\xce",
     b"\xca\xfe\xba\xbe",
 }
+
+# AWS publishes each Lambda runtime as a container image, which anyone can read.
+IMAGE_REGISTRY = "https://public.ecr.aws"
+IMAGE_REPOSITORY = "lambda/python"
+IMAGE_ARCHITECTURES = {"x86_64": "amd64", "arm64": "arm64"}
+IMAGE_MANIFESTS = ", ".join(
+    [
+        "application/vnd.oci.image.index.v1+json",
+        "application/vnd.oci.image.manifest.v1+json",
+        "application/vnd.docker.distribution.manifest.list.v2+json",
+        "application/vnd.docker.distribution.manifest.v2+json",
+    ]
+)
+# Where the runtime keeps its packages: /var/runtime in older images, site-packages in newer ones.
+IMAGE_PACKAGE_RECORD = re.compile(
+    r"(?:\./)?var/(?:runtime|lang/lib/python[\d.]+/site-packages)/([^/]+)-([^-/]+)\.dist-info/RECORD"
+)
+# In the runtime, but other libraries need their own versions of the first four,
+# and the last two are part of the image's Python rather than something functions use.
+KEPT_PACKAGES = {"urllib3", "jmespath", "python-dateutil", "six", "pip", "setuptools"}
 
 
 class PackagingError(Exception):
@@ -302,6 +329,103 @@ def add_bytecode(root: Path, runtime: str, lambda_path: str, max_size: int = MAX
         )
         return False
     return True
+
+
+def read_layer_packages(session: requests.Session, url: str) -> dict[str, list[str]]:
+    """The packages in one image layer, with the globs that match their files. Nothing is saved."""
+    found = {}
+    with session.get(url, stream=True, timeout=30) as response:
+        response.raise_for_status()
+        with tarfile.open(fileobj=response.raw, mode="r|gz") as layer:
+            for member in layer:
+                match = IMAGE_PACKAGE_RECORD.fullmatch(member.name)
+                record = layer.extractfile(member) if match and member.isfile() else None
+                if match is None or record is None:
+                    continue
+                paths = [row[0] for row in csv.reader(record.read().decode().splitlines()) if row]
+                tops = {path.split("/")[0] for path in paths}
+                modules = {
+                    top for top in tops if top not in ("", "..", "bin", "__pycache__") and not top.endswith(".dist-info")
+                }
+                found[normalize_name(match[1])] = [*sorted(modules), f"{match[1]}-*.dist-info"]
+    return found
+
+
+@lru_cache(maxsize=None)
+def lambda_packages(runtime: str, architecture: str) -> dict[str, list[str]]:
+    """Packages to leave out because the Lambda runtime has them, with the globs that match their files.
+
+    Read from AWS's public image of the runtime, and remembered until AWS publishes a new one.
+    """
+    base = f"{IMAGE_REGISTRY}/v2/{IMAGE_REPOSITORY}"
+    try:
+        with requests.Session() as session:
+            token = session.get(
+                f"{IMAGE_REGISTRY}/token/",
+                params={"service": "public.ecr.aws", "scope": f"repository:{IMAGE_REPOSITORY}:pull"},
+                timeout=30,
+            )
+            token.raise_for_status()
+            session.headers.update({"Authorization": f"Bearer {token.json()['token']}", "Accept": IMAGE_MANIFESTS})
+
+            def manifest(reference: str) -> dict:
+                response = session.get(f"{base}/manifests/{reference}", timeout=30)
+                response.raise_for_status()
+                return response.json()
+
+            wanted = IMAGE_ARCHITECTURES[architecture]
+            images = manifest(runtime[len("python") :])["manifests"]
+            digest = next(image["digest"] for image in images if image.get("platform", {}).get("architecture") == wanted)
+            packages = read_cache(digest)
+            if packages is None:
+                urls = [f"{base}/blobs/{layer['digest']}" for layer in manifest(digest)["layers"]]
+                packages = {}
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    for found in pool.map(lambda url: read_layer_packages(session, url), urls):
+                        packages.update(found)
+                if "boto3" not in packages:
+                    raise PackagingError("no packages were found in it")
+                write_cache(digest, packages)
+    except (
+        PackagingError,
+        requests.RequestException,
+        urllib3.exceptions.HTTPError,
+        tarfile.TarError,
+        zlib.error,
+        OSError,
+        EOFError,
+        KeyError,
+        ValueError,
+        StopIteration,
+    ) as error:
+        raise PackagingError(
+            f"`exclude_lambda_packages` could not read AWS's public image for {runtime} on {architecture}: {error!r}. "
+            "Try again, or turn the setting off."
+        ) from error
+    return {name: globs for name, globs in sorted(packages.items()) if name not in KEPT_PACKAGES}
+
+
+def cache_file(digest: str) -> Path:
+    return Path.home() / ".cache" / "zappa" / "lambda-packages" / f"{digest.replace(':', '-')}.json"
+
+
+def read_cache(digest: str) -> Optional[dict[str, list[str]]]:
+    try:
+        return json.loads(cache_file(digest).read_text())
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def write_cache(digest: str, packages: dict[str, list[str]]) -> None:
+    """Remember the packages. Without a writable home folder they are read again next time."""
+    try:
+        path = cache_file(digest)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        partial = path.with_suffix(f".{os.getpid()}")
+        partial.write_text(json.dumps(packages))
+        partial.replace(path)
+    except (OSError, RuntimeError):
+        logger.debug("Could not save the list of Lambda packages", exc_info=True)
 
 
 class DependencyLayer:
