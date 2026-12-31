@@ -81,6 +81,7 @@
     - [Remote Environment Variables (via an S3 file)](#remote-environment-variables-via-an-s3-file)
   - [API Gateway Context Variables](#api-gateway-context-variables)
   - [Catching Unhandled Exceptions](#catching-unhandled-exceptions)
+  - [Finding Runs That Time Out](#finding-runs-that-time-out)
   - [Using Custom AWS IAM Roles and Policies](#using-custom-aws-iam-roles-and-policies)
     - [Custom AWS IAM Roles and Policies for Deployment](#custom-aws-iam-roles-and-policies-for-deployment)
     - [Custom AWS IAM Roles and Policies for Execution](#custom-aws-iam-roles-and-policies-for-execution)
@@ -1382,6 +1383,8 @@ to change Zappa's behavior. Use these at your own risk!
             "Key": "Value",  // Example Key and value
             "Key2": "Value2",
             },
+        "timeout_alarm_actions": ["arn:aws:sns:us-east-1:123456789012:my-alerts"], // Notify these when a run reaches `timeout_seconds`. Default null. See [Finding Runs That Time Out](#finding-runs-that-time-out).
+        "timeout_traceback_seconds": 5, // Log where every thread is when a run has this many seconds left. Default null. See [Finding Runs That Time Out](#finding-runs-that-time-out).
         "timeout_seconds": 30, // Maximum lifespan for the Lambda function (default 30, max 900.)
         "touch": true, // GET the production URL upon initial deployment (default True)
         "touch_path": "/", // The endpoint path to GET when checking the initial deployment (default "/")
@@ -1719,6 +1722,30 @@ def unhandled_exceptions(e, event, context):
 You may still need a similar exception handler inside your application, this is just a way to catch exception which happen at the Zappa/WSGI layer (typically event-based invocations, misconfigured settings, bad Lambda packages, and permissions issues).
 
 By default, AWS Lambda will attempt to retry an event based (non-API Gateway, e.g. CloudWatch) invocation if an exception has been thrown. However, you can prevent this by returning True, as in example above, so Zappa that will not re-raise the uncaught exception, thus preventing AWS Lambda from retrying the current invocation.
+
+### Finding Runs That Time Out
+
+When a run reaches `timeout_seconds`, Lambda stops it from outside. Your code gets no exception, so neither `exception_handler` nor most error trackers report it. Two settings help, and both are off by default:
+
+```javascript
+{
+    "production": {
+        ...
+        "timeout_seconds": 900,
+        "timeout_alarm_actions": ["arn:aws:sns:us-east-1:123456789012:my-alerts"],
+        "timeout_traceback_seconds": 10
+    }
+}
+```
+
+`timeout_alarm_actions` creates a CloudWatch alarm named `<function name>-timeouts` on `zappa deploy` and `zappa update`, and removes it on `zappa undeploy`.
+
+* It notifies once, then stays on until about an hour has passed without another timeout.
+* An alarm can only notify an SNS topic in its own region. Stages that use `extends` inherit the setting, so set it again for stages in other regions.
+* To remove the alarm, set `[]` and update. Removing the setting leaves the alarm as it is.
+* The deploying user needs `cloudwatch:PutMetricAlarm` and `cloudwatch:DeleteAlarms`. If the alarm cannot be updated, the command fails after the new code is live.
+
+`timeout_traceback_seconds` writes the file, line and function every thread is running to the function's log when a run has that many seconds left. It contains no variable values. It uses Python's `faulthandler`, which also works while the interpreter is blocked. A run that is badly short of memory may still be too slow to finish writing, so allow several seconds. An app that calls `faulthandler.dump_traceback_later` itself should not use this setting, as there is only one such timer.
 
 ### Using Custom AWS IAM Roles and Policies
 

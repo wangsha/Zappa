@@ -4189,6 +4189,38 @@ class Zappa:
         except botocore.exceptions.ClientError as e:
             logger.exception(f"Couldn't remove '{group_name}' because of: {e}")
 
+    @staticmethod
+    def get_timeout_alarm_name(lambda_name):
+        return f"{lambda_name}-timeouts"
+
+    def put_timeout_alarm(self, lambda_name, timeout_seconds, alarm_actions):
+        """
+        Create or replace the CloudWatch alarm that fires when a run reaches the function's timeout.
+
+        CloudWatch measures the run from outside, so this works when the app is too stuck to report anything.
+        """
+        self.cloudwatch.put_metric_alarm(
+            AlarmName=self.get_timeout_alarm_name(lambda_name),
+            AlarmDescription=f"A run of {lambda_name} reached its {timeout_seconds} second timeout. Managed by Zappa.",
+            Namespace="AWS/Lambda",
+            MetricName="Duration",
+            Dimensions=[{"Name": "FunctionName", "Value": lambda_name}],
+            Statistic="Maximum",
+            # A timed out run can be reported as slightly shorter than the timeout.
+            Threshold=timeout_seconds * 1000 * 0.99,
+            ComparisonOperator="GreaterThanOrEqualToThreshold",
+            # Any timeout within an hour keeps the alarm on, so a bad spell notifies once.
+            Period=900,
+            EvaluationPeriods=4,
+            DatapointsToAlarm=1,
+            TreatMissingData="notBreaching",
+            AlarmActions=alarm_actions,
+        )
+
+    def delete_timeout_alarm(self, lambda_name):
+        """Does nothing when there is no alarm."""
+        self.cloudwatch.delete_alarms(AlarmNames=[self.get_timeout_alarm_name(lambda_name)])
+
     def remove_lambda_function_logs(self, lambda_function_name):
         """
         Remove all logs that are assigned to a given lambda function id.

@@ -154,6 +154,8 @@ class ZappaCLI:
     django_settings = None
     manage_roles = True
     exception_handler = None
+    timeout_alarm_actions = None
+    timeout_traceback_seconds = None
     environment_variables = None
     authorizer = None
     xray_tracing = False
@@ -1152,6 +1154,8 @@ class ZappaCLI:
             if ws_url:
                 click.echo("WebSocket URL: " + click.style(ws_url, bold=True))
 
+        self.update_timeout_alarm()
+
     def update(self, source_zip=None, no_upload=False, docker_image_uri=None):
         """
         Repackage and update the function code.
@@ -1458,6 +1462,8 @@ class ZappaCLI:
             if ws_url:
                 click.echo("WebSocket URL: " + click.style(ws_url, bold=True))
 
+        self.update_timeout_alarm()
+
     def rollback(self, revision):
         """
         Rollsback the currently deploy lambda code to a previous revision.
@@ -1551,6 +1557,9 @@ class ZappaCLI:
 
         self.unschedule()  # removes event triggers, including warm up event.
 
+        if self.timeout_alarm_actions is not None:
+            self.zappa.delete_timeout_alarm(self.lambda_name)
+
         self.zappa.delete_lambda_function(self.lambda_name)
         if remove_logs:
             self.zappa.remove_lambda_function_logs(self.lambda_name)
@@ -1583,6 +1592,23 @@ class ZappaCLI:
                 self.zappa.delete_efs(self.lambda_name)
 
         click.echo(click.style("Done", fg="green", bold=True) + "!")
+
+    def update_timeout_alarm(self):
+        """
+        Create, update or remove the timeout alarm. Stages without `timeout_alarm_actions` are left alone,
+        so deploying them needs no CloudWatch permissions.
+
+        This runs last: the function is already live, and a missing alarm must not go unnoticed.
+        """
+        if self.timeout_alarm_actions is None:
+            return
+        try:
+            if self.timeout_alarm_actions:
+                self.zappa.put_timeout_alarm(self.lambda_name, self.timeout_seconds, self.timeout_alarm_actions)
+            else:
+                self.zappa.delete_timeout_alarm(self.lambda_name)
+        except botocore.exceptions.ClientError as error:
+            raise ClickException(f"The function is live, but its timeout alarm could not be updated: {error}")
 
     def update_cognito_triggers(self):
         """
@@ -2944,6 +2970,8 @@ class ZappaCLI:
         self.domain = self.stage_config.get("domain", None)
         self.base_path = self.stage_config.get("base_path", None)
         self.timeout_seconds = self.stage_config.get("timeout_seconds", 30)
+        self.timeout_alarm_actions = self.stage_config.get("timeout_alarm_actions", None)
+        self.timeout_traceback_seconds = self.stage_config.get("timeout_traceback_seconds", None)
         dead_letter_arn = self.stage_config.get("dead_letter_arn", "")
         self.dead_letter_config = {"TargetArn": dead_letter_arn} if dead_letter_arn else {}
         self.cognito = self.stage_config.get("cognito", None)
@@ -3352,6 +3380,8 @@ class ZappaCLI:
             settings_s += "EXCEPTION_HANDLER='{0!s}'\n".format(self.exception_handler)
         else:
             settings_s += "EXCEPTION_HANDLER=None\n"
+
+        settings_s += f"TIMEOUT_TRACEBACK_SECONDS={self.timeout_traceback_seconds!r}\n"
 
         if self.debug:
             settings_s = settings_s + "DEBUG=True\n"

@@ -830,10 +830,30 @@
             "type": "string"
           }
         },
+        "timeout_alarm_actions": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "description": "ARNs, such as SNS topics, that a CloudWatch alarm notifies when a run reaches timeout_seconds. An empty list removes the alarm.",
+          "default": null,
+          "items": {
+            "type": "string"
+          }
+        },
         "timeout_seconds": {
           "type": "integer",
           "description": "Lambda timeout in seconds (max 900).",
           "default": 30
+        },
+        "timeout_traceback_seconds": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Log where every thread is when a run has this many seconds left before timeout_seconds.",
+          "default": null,
+          "exclusiveMinimum": 0
         },
         "touch": {
           "type": "boolean",
