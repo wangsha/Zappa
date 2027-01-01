@@ -486,7 +486,10 @@ class TestZappa(unittest.TestCase):
         zappa_cli.tail(since=0, filter_pattern="", keep_open=False)
         zappa_cli.schedule()
         zappa_cli.unschedule()
-        zappa_cli.undeploy(no_confirm=True, remove_logs=True)
+        # The recorded session predates role clean-up, which tests/test_undeploy_shared.py covers.
+        with mock.patch.object(zappa_cli.zappa, "delete_iam_role", return_value=None) as delete_role:
+            zappa_cli.undeploy(no_confirm=True, remove_logs=True)
+        delete_role.assert_called_once_with()
 
     @placebo_session
     def test_cli_aws_status(self, session):

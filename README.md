@@ -645,6 +645,10 @@ want to keep those logs, you can specify the `--remove-logs` argument to purge t
 
     $ zappa undeploy production --remove-logs
 
+With a function URL and `function_url_domains`, `undeploy` also deletes the function's CloudFront distribution. It stops before deleting anything when the distribution has another origin, or an alias that is not in `function_url_domains`, because other apps depend on it. `zappa certify` does not change a distribution that has another origin either.
+
+The IAM role that Zappa created is deleted too, unless a function in any region still uses it, it holds policies that Zappa did not add, or `manage_roles` is `false`.
+
 ### Package
 
 If you want to build your application package without actually uploading and registering it as a Lambda function, you can use the `package` command:
