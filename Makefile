@@ -107,6 +107,7 @@ tests:
 		tests/test_asgi.py \
 		tests/test_settings_schema.py \
 		tests/test_validate.py \
+		tests/test_undeploy_shared.py \
 		--cov=zappa \
 		--cov-report=xml \
 		--durations=0

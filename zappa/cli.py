@@ -1533,6 +1533,16 @@ class ZappaCLI:
         if not self._confirm("undeploy", "Are you sure you want to undeploy? [y/n] ", auto_confirm=no_confirm):
             return
 
+        # Check before deleting anything, so that a refusal leaves the whole deployment in place.
+        if self.use_function_url and self.function_url_domains:
+            try:
+                self.zappa.check_function_url_custom_domain(self.lambda_name, self.function_url_domains)
+            except EnvironmentError as e:
+                raise ClickException(str(e))
+
+        # Scheduled runs and event triggers go first, so that a later failure cannot leave them running.
+        self.unschedule()
+
         if self.use_alb:
             self.zappa.undeploy_lambda_alb(self.lambda_name)
 
@@ -1552,10 +1562,8 @@ class ZappaCLI:
 
         if self.use_function_url:
             if self.function_url_domains:
-                self.zappa.undeploy_function_url_custom_domain(self.lambda_name)
+                self.zappa.undeploy_function_url_custom_domain(self.lambda_name, self.function_url_domains)
             self.zappa.delete_lambda_function_url(self.lambda_arn)
-
-        self.unschedule()  # removes event triggers, including warm up event.
 
         if self.timeout_alarm_actions is not None:
             self.zappa.delete_timeout_alarm(self.lambda_name)
@@ -1590,6 +1598,11 @@ class ZappaCLI:
             if has_auto_created:
                 click.echo("Deleting auto-created EFS resources...")
                 self.zappa.delete_efs(self.lambda_name)
+
+        if self.manage_roles and not self.stage_config.get("role_arn"):
+            kept = self.zappa.delete_iam_role()
+            if kept:
+                click.echo("Kept the IAM role {}: {}".format(self.zappa.role_name, kept))
 
         click.echo(click.style("Done", fg="green", bold=True) + "!")
 
@@ -2788,12 +2801,15 @@ class ZappaCLI:
 
         if self.use_function_url:
             self.lambda_arn = self.zappa.get_lambda_function(function_name=self.lambda_name)
-            dns_name = self.zappa.update_lambda_function_url_domains(
-                self.lambda_arn,
-                self.function_url_domains,
-                cert_arn,
-                self.function_url_cloudfront_config,
-            )
+            try:
+                dns_name = self.zappa.update_lambda_function_url_domains(
+                    self.lambda_arn,
+                    self.function_url_domains,
+                    cert_arn,
+                    self.function_url_cloudfront_config,
+                )
+            except EnvironmentError as e:
+                raise ClickException(str(e))
             if route53:
                 for domain in self.function_url_domains:
                     self.zappa.update_route53_records(domain, dns_name)

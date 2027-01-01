@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+* Fix `zappa undeploy` deleting a CloudFront distribution that other apps share, and `zappa certify` overwriting one
+  - Both now stop before changing anything when the distribution has another origin. `undeploy` also stops when it has an alias missing from `function_url_domains`.
+* `zappa undeploy` removes scheduled events first, and no longer stops halfway when a Route 53 record cannot be removed
+  - It removes the domain's records that point at the deleted distribution, whatever their type, and no others.
+* `zappa undeploy` deletes the IAM role that Zappa created, unless a function in any region uses it or it holds policies Zappa did not add
+  - Needs `iam:GetRole`, `iam:ListRolePolicies`, `iam:ListAttachedRolePolicies`, `iam:DeleteRolePolicy`, `iam:DeleteRole` and `lambda:ListFunctions`. Without them the role is kept and the reason is printed.
 * Add `timeout_alarm_actions`, which creates a CloudWatch alarm that notifies, for example, an SNS topic when a run reaches `timeout_seconds`
 * Add `timeout_traceback_seconds`, which logs where every thread is shortly before Lambda stops a run
 * Load the app while Lambda starts instead of during the first request, so cold starts are shorter. Turn off with `INSTANTIATE_LAMBDA_HANDLER_ON_IMPORT=false` in `aws_environment_variables`

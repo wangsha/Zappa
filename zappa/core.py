@@ -2036,6 +2036,56 @@ class Zappa:
     ##
     # Cloudfront distribution
     ##
+    def get_function_url_distributions(self, hostname):
+        """
+        Return every CloudFront distribution that has the function URL's host as an origin.
+        """
+        pages = self.cloudfront_client.get_paginator("list_distributions").paginate()
+        return [
+            item
+            for page in pages
+            for item in page["DistributionList"].get("Items", [])
+            if hostname in [origin["DomainName"] for origin in item["Origins"]["Items"]]
+        ]
+
+    @staticmethod
+    def require_own_distributions(distributions, hostname, domains=None):
+        """
+        Raise if a distribution also serves something other than this function.
+
+        Changing or deleting a shared distribution takes down every other app behind it.
+        With `domains`, hosts that are not in the settings count as another app's too.
+        """
+        for item in distributions:
+            others = [origin["DomainName"] for origin in item["Origins"]["Items"] if origin["DomainName"] != hostname]
+            if domains is not None:
+                known = {domain.lower() for domain in domains}
+                others += [alias for alias in item.get("Aliases", {}).get("Items", []) if alias.lower() not in known]
+            if others:
+                raise EnvironmentError(
+                    "CloudFront distribution {} also serves {}. Nothing was changed, because that would take them "
+                    "down. Remove this function from the distribution and its DNS records first, or manage the "
+                    "distribution outside Zappa.".format(item["Id"], ", ".join(others))
+                )
+
+    def check_function_url_custom_domain(self, lambda_name, domains):
+        """
+        Raise if undeploying the function would delete a distribution that it shares.
+        """
+        hostname = self.get_function_url_hostname(lambda_name)
+        if hostname:
+            self.require_own_distributions(self.get_function_url_distributions(hostname), hostname, domains)
+
+    def get_function_url_hostname(self, lambda_name):
+        try:
+            response = self.lambda_client.list_function_url_configs(FunctionName=lambda_name, MaxItems=50)
+        except botocore.exceptions.ClientError as e:
+            if e.response["Error"]["Code"] == "ResourceNotFoundException":
+                return None
+            raise
+        configs = response.get("FunctionUrlConfigs", [])
+        return urllib.parse.urlparse(configs[0]["FunctionUrl"]).hostname if configs else None
+
     def update_lambda_function_url_domains(self, function_name, function_url_domains, certificate_arn, cloudfront_config):
         response = self.lambda_client.list_function_url_configs(FunctionName=function_name, MaxItems=50)
         if not response.get("FunctionUrlConfigs", []):
@@ -2114,12 +2164,8 @@ class Zappa:
             }
 
         config.update(cloudfront_config)
-        distributions = self.cloudfront_client.list_distributions()
-        distributions = [
-            item
-            for item in distributions["DistributionList"]["Items"]
-            if url.hostname in [origin["DomainName"] for origin in item["Origins"]["Items"]]
-        ]
+        distributions = self.get_function_url_distributions(url.hostname)
+        self.require_own_distributions(distributions, url.hostname)
 
         if not distributions:
             response = self.cloudfront_client.create_distribution(DistributionConfig=config)
@@ -3001,21 +3047,19 @@ class Zappa:
             yield api
 
     def undeploy_function_url_custom_domain(self, lambda_name, domains=None):
-
-        response = self.lambda_client.list_function_url_configs(FunctionName=lambda_name, MaxItems=50)
-        if not response.get("FunctionUrlConfigs", []):
+        """
+        Delete the function's own CloudFront distribution and the DNS records that point at it.
+        """
+        hostname = self.get_function_url_hostname(lambda_name)
+        if not hostname:
             logger.info("no function url configured on lambda. skip delete custom domains")
-        url = response["FunctionUrlConfigs"][0]["FunctionUrl"]
-        url = urllib.parse.urlparse(url)
-        distributions = self.cloudfront_client.list_distributions()
-        distributions = [
-            item
-            for item in distributions["DistributionList"]["Items"]
-            if url.hostname in [origin["DomainName"] for origin in item["Origins"]["Items"]]
-        ]
+            return
 
-        for distribution in distributions:
-            id = distribution["Id"]
+        distributions = self.get_function_url_distributions(hostname)
+        self.require_own_distributions(distributions, hostname, domains or [])
+
+        for item in distributions:
+            id = item["Id"]
             distribution = self.cloudfront_client.get_distribution(Id=id)
             new_config = distribution["Distribution"]["DistributionConfig"]
             new_config["Enabled"] = False
@@ -3023,7 +3067,6 @@ class Zappa:
             response = self.cloudfront_client.update_distribution(
                 DistributionConfig=new_config, Id=id, IfMatch=distribution["ETag"]
             )
-            response
             logger.info("wait for distribution to be disabled.")
             waiter = self.cloudfront_client.get_waiter("distribution_deployed")
             waiter.wait(Id=id, WaiterConfig={"Delay": 20, "MaxAttempts": 20})
@@ -3031,9 +3074,12 @@ class Zappa:
             if delete_response["ResponseMetadata"]["HTTPStatusCode"] == 204:
                 logger.info("cloudfront distribution deleted")
 
-            # attempt remove 53 record
-            for domain in distribution["Distribution"]["DistributionConfig"]["Aliases"].get("Items", []):
-                self.delete_route53_records(domain, distribution["Distribution"]["DomainName"])
+            for domain in new_config["Aliases"].get("Items", []):
+                try:
+                    self.delete_route53_records(domain, distribution["Distribution"]["DomainName"])
+                except botocore.exceptions.ClientError as e:
+                    # A leftover record must not stop the rest of the undeploy.
+                    logger.warning("could not remove the route 53 record for {}: {}".format(domain, e))
 
     def undeploy_api_gateway(self, lambda_name, domain_name=None, base_path=None):
         """
@@ -3471,32 +3517,31 @@ class Zappa:
 
     def delete_route53_records(self, domain_name, dns_name):
         """
-        Updates Route53 Records following GW domain creation
+        Remove the domain's Route53 records that point at dns_name, and no others.
         """
         zone_id = self.get_hosted_zone_id_for_domain(domain_name)
+        if not zone_id:
+            logger.info("no route 53 zone for {}".format(domain_name))
+            return None
 
-        is_apex = self.route53.get_hosted_zone(Id=zone_id)["HostedZone"]["Name"][:-1] == domain_name
-        if is_apex:
-            record_set = {
-                "Name": domain_name,
-                "Type": "A",
-                "AliasTarget": {
-                    "HostedZoneId": "Z2FDTNDATAQYW2",  # This is a magic value that means "CloudFront"
-                    "DNSName": dns_name,
-                    "EvaluateTargetHealth": False,
-                },
-            }
-        else:
-            record_set = {
-                "Name": domain_name,
-                "Type": "CNAME",
-                "ResourceRecords": [{"Value": dns_name}],
-                "TTL": 60,
-            }
+        def host(name):
+            return name.replace("\\052", "*").rstrip(".").lower()
+
+        pages = self.route53.get_paginator("list_resource_record_sets").paginate(HostedZoneId=zone_id)
+        records = []
+        for record in (record for page in pages for record in page["ResourceRecordSets"]):
+            targets = [item["Value"] for item in record.get("ResourceRecords", [])]
+            if "AliasTarget" in record:
+                targets = [record["AliasTarget"]["DNSName"]]
+            if host(record["Name"]) == host(domain_name) and [host(target) for target in targets] == [host(dns_name)]:
+                records.append(record)
+        if not records:
+            logger.info("no route 53 record for {} points at {}".format(domain_name, dns_name))
+            return None
 
         response = self.route53.change_resource_record_sets(
             HostedZoneId=zone_id,
-            ChangeBatch={"Changes": [{"Action": "DELETE", "ResourceRecordSet": record_set}]},
+            ChangeBatch={"Changes": [{"Action": "DELETE", "ResourceRecordSet": record} for record in records]},
         )
 
         if response["ResponseMetadata"]["HTTPStatusCode"] == 200:
@@ -3698,6 +3743,44 @@ class Zappa:
             updated = True
 
         return self.credentials_arn, updated
+
+    def delete_iam_role(self):
+        """
+        Delete the role that Zappa created for a function that is now deleted.
+
+        Returns None when it is gone, or why it was kept. IAM roles are shared by all regions, so a role is
+        kept unless every region shows that no function uses it, and when it holds anything Zappa did not add.
+        """
+        try:
+            role_arn = self.iam_client.get_role(RoleName=self.role_name)["Role"]["Arn"]
+            inline = self.iam_client.list_role_policies(RoleName=self.role_name)["PolicyNames"]
+            attached = self.iam_client.list_attached_role_policies(RoleName=self.role_name)["AttachedPolicies"]
+            if attached or set(inline) - {"zappa-permissions"}:
+                return "it has policies that Zappa did not add"
+
+            for region in self.boto_session.get_available_regions("lambda"):
+                client = self.boto_session.client("lambda", region_name=region)
+                try:
+                    for page in client.get_paginator("list_functions").paginate():
+                        for function in page["Functions"]:
+                            if function["Role"] == role_arn:
+                                return "{} in {} uses it".format(function["FunctionName"], region)
+                except botocore.exceptions.ClientError as e:
+                    # A region that is not enabled for the account holds no functions.
+                    if e.response["Error"]["Code"] not in ("UnrecognizedClientException", "InvalidClientTokenId"):
+                        raise
+
+            for policy in inline:
+                self.iam_client.delete_role_policy(RoleName=self.role_name, PolicyName=policy)
+            self.iam_client.delete_role(RoleName=self.role_name)
+        except botocore.exceptions.ClientError as e:
+            if e.response["Error"]["Code"] == "NoSuchEntity":
+                return None
+            return str(e)
+        except botocore.exceptions.BotoCoreError as e:
+            return str(e)
+        logger.info("deleted IAM role {}".format(self.role_name))
+        return None
 
     def _clear_policy(self, lambda_name):
         """
